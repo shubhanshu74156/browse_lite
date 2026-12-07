@@ -1,0 +1,9 @@
+[package]
+name = "lite-browser-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Replays browsing scripts against the core and prints engine commands"
+
+[dependencies]
+lite-browser-core = { path = "../core" }

@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #2b2c30; color: #e8e8ea;
+    font: 13px "Segoe UI", system-ui, sans-serif; user-select: none; }
+  body { border: 1px solid #44454b; border-radius: 0 0 10px 10px; padding: 4px 0; }
+  .row { display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 12px; cursor: default; }
+  .row.sel { background: #3d4a66; }
+  .icon { width: 16px; flex: none; text-align: center; color: #9a9ba1; }
+  .title { flex: 0 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .url { flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #7aa2f7; }
+</style>
+</head>
+<body>
+<div id="list"></div>
+<script>
+  const send = (m) => window.ipc.postMessage(JSON.stringify(m));
+  // Called from Rust: rows are { kind: 'search'|'go'|'history', title, url }.
+  window.show = (rows, selected) => {
+    const list = document.getElementById('list');
+    list.replaceChildren();
+    rows.forEach((r, i) => {
+      const row = document.createElement('div');
+      row.className = 'row' + (i === selected ? ' sel' : '');
+      const icon = document.createElement('span'); icon.className = 'icon';
+      icon.textContent = { search: '⌕', go: '→', history: '◷', bookmark: '★' }[r.kind] || '';
+      const title = document.createElement('span'); title.className = 'title';
+      const url = document.createElement('span'); url.className = 'url';
+      if (r.kind === 'search') { title.textContent = r.title; url.textContent = '— Search'; url.style.color = '#9a9ba1'; }
+      else { title.textContent = r.title || r.url; url.textContent = r.title ? r.url : ''; }
+      row.append(icon, title, url);
+      // mousedown, not click: the address bar loses focus (and hides this) on mouseup.
+      row.addEventListener('mousedown', (e) => { e.preventDefault(); send({ t: 'pick', i }); });
+      list.append(row);
+    });
+  };
+</script>
+</body>
+</html>

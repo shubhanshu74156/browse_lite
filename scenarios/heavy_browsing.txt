@@ -1,0 +1,33 @@
+# A heavy browsing session: many tabs, music, a half-filled form, memory pressure.
+# Run: cargo run -p lite-browser-sim -- scenarios/heavy_browsing.txt
+
+open https://news.example
+open https://music.example
+media 2 on
+open https://mail.example
+form 3 on
+open https://video.example
+report 4 450
+open https://docs.example
+open https://shop.example
+open-bg https://later-1.example
+open-bg https://later-2.example
+open-bg https://later-3.example
+stats
+
+# go back to an old tab: it is recreated from saved state
+activate 1
+stats
+
+# idle for 10 minutes
+tick 600
+stats
+
+pressure critical
+stats
+
+background
+foreground
+form 3 off
+close 1
+stats

@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- Browse Lite: a memory module whose usage meter reads "low" (one of three chips
+       filled), with a leaf for lightness. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#34d399"/>
+      <stop offset="1" stop-color="#0f766e"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="56" fill="url(#bg)"/>
+  <!-- memory module with its key notch -->
+  <path d="M40 100h176a10 10 0 0 1 10 10v56a6 6 0 0 1-6 6h-80v-10h-16v10H36a6 6 0 0 1-6-6v-56a10 10 0 0 1 10-10z" fill="#fff"/>
+  <!-- usage meter: low -->
+  <rect x="48" y="114" width="44" height="34" rx="6" fill="#0f766e"/>
+  <rect x="106" y="114" width="44" height="34" rx="6" fill="none" stroke="#0f766e" stroke-width="6" opacity=".45"/>
+  <rect x="164" y="114" width="44" height="34" rx="6" fill="none" stroke="#0f766e" stroke-width="6" opacity=".45"/>
+  <!-- contacts -->
+  <g fill="#f5b942">
+    <rect x="44" y="158" width="8" height="10" rx="1.5"/><rect x="60" y="158" width="8" height="10" rx="1.5"/>
+    <rect x="76" y="158" width="8" height="10" rx="1.5"/><rect x="92" y="158" width="8" height="10" rx="1.5"/>
+    <rect x="108" y="158" width="8" height="10" rx="1.5"/><rect x="140" y="158" width="8" height="10" rx="1.5"/>
+    <rect x="156" y="158" width="8" height="10" rx="1.5"/><rect x="172" y="158" width="8" height="10" rx="1.5"/>
+    <rect x="188" y="158" width="8" height="10" rx="1.5"/><rect x="204" y="158" width="8" height="10" rx="1.5"/>
+  </g>
+  <!-- leaf -->
+  <circle cx="196" cy="66" r="34" fill="#ecfdf5"/>
+  <path d="M178 84c-2-26 14-40 38-38 2 24-12 40-38 38z" fill="#10b981"/>
+  <path d="M182 80 210 52" stroke="#ecfdf5" stroke-width="4" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,31 @@
+// Windows resources of browse-lite.exe: the icon (id 1, also used for the window and the
+// Start menu shortcut) and the version information Explorer and Task Manager show.
+// build.rs fills in the @...@ values.
+#include <winver.h>
+
+1 ICON "@ICON@"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION @MAJOR@, @MINOR@, @PATCH@, 0
+PRODUCTVERSION @MAJOR@, @MINOR@, @PATCH@, 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Browse Lite"
+      VALUE "FileDescription", "Browse Lite"
+      VALUE "FileVersion", "@VERSION@"
+      VALUE "InternalName", "browse-lite"
+      VALUE "OriginalFilename", "browse-lite.exe"
+      VALUE "ProductName", "Browse Lite"
+      VALUE "ProductVersion", "@VERSION@"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

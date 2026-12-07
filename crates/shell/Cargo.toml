@@ -1,0 +1,41 @@
+[package]
+name = "lite-browser-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Browse Lite: a Windows browser (WebView2) that keeps memory use low, driven by the core's live-tab pool"
+
+# The app is called Browse Lite; the exe is browse-lite.exe.
+[[bin]]
+name = "browse-lite"
+path = "src/main.rs"
+
+[dependencies]
+lite-browser-core = { path = "../core" }
+tao = "0.38"
+wry = "0.58"
+serde_json = "1"
+adblock = "0.13"
+ureq = "3"
+sha2 = "0.10"
+
+[target.'cfg(windows)'.build-dependencies]
+# Embeds the icon and version information (name shown in Task Manager) into the exe.
+embed-resource = "3"
+
+[target.'cfg(windows)'.dependencies]
+# Same versions wry uses, for WebView2 TrySuspend/Resume.
+webview2-com = "0.39"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

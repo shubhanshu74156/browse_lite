@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { --bg: #232428; --row: #2b2c30; --hover: #34353a; --text: #e8e8ea; --muted: #9a9ba1;
+    --accent: #7aa2f7; --danger: #f7768e; --border: #3a3b40; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--text);
+    font: 13px "Segoe UI", system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; border-left: 1px solid var(--border); }
+  header { display: flex; align-items: center; gap: 2px; padding: 8px 8px 0; border-bottom: 1px solid var(--border); }
+  header button.sec { border: 0; background: none; color: var(--muted); padding: 8px 10px; font: inherit;
+    border-bottom: 2px solid transparent; }
+  header button.sec.on { color: var(--text); border-bottom-color: var(--accent); }
+  header .close { margin-left: auto; width: 28px; height: 28px; border: 0; border-radius: 6px; background: none;
+    color: var(--muted); font-size: 18px; }
+  header .close:hover { background: #ffffff14; color: var(--text); }
+  main { flex: 1; overflow-y: auto; padding: 10px 12px 20px; }
+  .tools { display: flex; gap: 8px; margin-bottom: 10px; }
+  input[type=search], input[type=text] { flex: 1; height: 30px; padding: 0 10px; border: 1px solid var(--border);
+    border-radius: 8px; background: var(--row); color: var(--text); font: inherit; outline: none; }
+  input:focus { border-color: var(--accent); }
+  button.btn { height: 30px; padding: 0 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--row);
+    color: var(--text); font: inherit; white-space: nowrap; }
+  button.btn:hover { background: var(--hover); }
+  button.btn.danger { color: var(--danger); }
+  .row { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 4px 8px; border-radius: 8px; }
+  .row:hover { background: var(--hover); }
+  .row img, .row .noicon { width: 16px; height: 16px; flex: none; border-radius: 3px; }
+  .row .noicon { background: #565f89; }
+  .row .text { flex: 1; min-width: 0; cursor: default; }
+  .row .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .u { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 12px; }
+  .row .acts { display: flex; gap: 2px; opacity: 0; }
+  .row:hover .acts { opacity: 1; }
+  .row .acts button { border: 0; background: none; color: var(--muted); padding: 4px 6px; border-radius: 5px; font: inherit; font-size: 12px; }
+  .row .acts button:hover { background: #ffffff1a; color: var(--text); }
+  .day { margin: 14px 8px 4px; color: var(--muted); font-size: 12px; font-weight: 600; }
+  .empty { color: var(--muted); text-align: center; margin-top: 40px; }
+  .bar { height: 4px; border-radius: 2px; background: var(--border); margin-top: 4px; overflow: hidden; }
+  .bar > div { height: 100%; background: var(--accent); }
+  .dl .acts { opacity: 1; }
+  .dl.failed .u, .dl.cancelled .u { color: var(--danger); }
+  h3 { margin: 18px 0 8px; font-size: 13px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  h3:first-child { margin-top: 4px; }
+  label.opt { display: flex; align-items: flex-start; gap: 10px; padding: 8px; border-radius: 8px; }
+  label.opt:hover { background: var(--hover); }
+  label.opt small { display: block; color: var(--muted); }
+  label.opt input { margin-top: 3px; }
+  .note { display: block; color: var(--muted); padding: 4px 8px; }
+</style>
+</head>
+<body>
+<header>
+  <button class="sec" data-s="bookmarks">Bookmarks</button>
+  <button class="sec" data-s="history">History</button>
+  <button class="sec" data-s="downloads">Downloads</button>
+  <button class="sec" data-s="settings">Settings</button>
+  <button class="close" title="Close (Esc)">&#215;</button>
+</header>
+<main id="main"></main>
+<script>
+  const send = (m) => window.ipc.postMessage(JSON.stringify(m));
+  const main = document.getElementById('main');
+  let section = 'bookmarks';
+  let data = null;
+  const el = (tag, props = {}, ...kids) => {
+    const e = Object.assign(document.createElement(tag), props);
+    e.append(...kids);
+    return e;
+  };
+  const icon = (src) => src ? el('img', { src, onerror() { this.replaceWith(el('span', { className: 'noicon' })); } })
+                            : el('span', { className: 'noicon' });
+  const size = (b) => b < 0 ? '?' : b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(0)} KB`
+                     : b < 1073741824 ? `${(b / 1048576).toFixed(1)} MB` : `${(b / 1073741824).toFixed(2)} GB`;
+  const fileName = (p, u) => (p || u || '').split(/[\\/]/).pop() || u;
+  const open = (url, e) => send({ t: 'open', url, newTab: !!(e && (e.ctrlKey || e.button === 1)) });
+
+  document.querySelectorAll('header .sec').forEach((b) => b.onclick = () => send({ t: 'section', s: b.dataset.s }));
+  document.querySelector('header .close').onclick = () => send({ t: 'close' });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') send({ t: 'close' }); });
+
+  // Called from Rust: which section to show and its data.
+  window.load = (s, d) => {
+    const keepSearch = s === section && document.activeElement?.type === 'search';
+    section = s; data = d;
+    document.querySelectorAll('header .sec').forEach((b) => b.classList.toggle('on', b.dataset.s === s));
+    if (keepSearch && s === 'history') { renderHistoryRows(); return; }
+    ({ bookmarks: renderBookmarks, history: renderHistory, downloads: renderDownloads, settings: renderSettings })[s]();
+  };
+
+  function renderBookmarks() {
+    const q = el('input', { type: 'search', placeholder: 'Search bookmarks' });
+    const list = el('div');
+    const draw = () => {
+      const f = q.value.toLowerCase();
+      const items = data.items.filter((b) => !f || b.url.toLowerCase().includes(f) || b.title.toLowerCase().includes(f));
+      list.replaceChildren(...items.map((b) => el('div', { className: 'row' },
+        icon(b.favicon),
+        el('div', { className: 'text', onclick: (e) => open(b.url, e), onauxclick: (e) => open(b.url, e), title: b.url },
+          el('div', { className: 't', textContent: b.title || b.url }), el('div', { className: 'u', textContent: b.url })),
+        el('div', { className: 'acts' }, el('button', { textContent: 'Remove', onclick: () => send({ t: 'bmRemove', url: b.url }) })))));
+      if (!items.length) list.append(el('div', { className: 'empty', textContent: data.items.length ? 'No matches' : 'No bookmarks yet. Press Ctrl+D or the ☆ in the address bar to add one.' }));
+    };
+    q.oninput = draw;
+    main.replaceChildren(el('div', { className: 'tools' }, q), list);
+    draw();
+  }
+
+  let historyList = null;
+  function renderHistory() {
+    const q = el('input', { type: 'search', placeholder: 'Search history' });
+    q.oninput = () => send({ t: 'histQuery', q: q.value });
+    const clear = el('button', { className: 'btn danger', textContent: 'Clear history', onclick: () => {
+      if (confirm('Delete all browsing history?')) send({ t: 'histClear' });
+    } });
+    historyList = el('div');
+    main.replaceChildren(el('div', { className: 'tools' }, q, clear), historyList);
+    renderHistoryRows();
+  }
+  function renderHistoryRows() {
+    let lastDay = '';
+    const rows = [];
+    for (const h of data.items) {
+      const day = new Date(h.time * 1000).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+      if (day !== lastDay) { rows.push(el('div', { className: 'day', textContent: day })); lastDay = day; }
+      const time = new Date(h.time * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+      rows.push(el('div', { className: 'row' },
+        el('div', { className: 'u', textContent: time, style: 'width:44px;flex:none' }),
+        el('div', { className: 'text', onclick: (e) => open(h.url, e), onauxclick: (e) => open(h.url, e), title: h.url },
+          el('div', { className: 't', textContent: h.title || h.url }), el('div', { className: 'u', textContent: h.url })),
+        el('div', { className: 'acts' }, el('button', { textContent: 'Remove', onclick: () => send({ t: 'histRemove', url: h.url }) }))));
+    }
+    if (!data.items.length) rows.push(el('div', { className: 'empty', textContent: 'No history' }));
+    historyList.replaceChildren(...rows);
+  }
+
+  function renderDownloads() {
+    const clear = el('button', { className: 'btn', textContent: 'Clear list', onclick: () => send({ t: 'dlClear' }) });
+    const rows = data.items.map((d, i) => {
+      const act = (label, action) => el('button', { textContent: label, onclick: () => send({ t: 'dl', i, key: d.key, action }) });
+      const acts = el('div', { className: 'acts' });
+      let status;
+      if (d.state === 'progress' || d.state === 'paused') {
+        status = `${size(d.received)} of ${size(d.total)}${d.state === 'paused' ? ' — Paused' : ''}`;
+        acts.append(d.state === 'paused' ? act('Resume', 'resume') : act('Pause', 'pause'), act('Cancel', 'cancel'));
+      } else if (d.state === 'done') {
+        status = size(d.total > 0 ? d.total : d.received);
+        acts.append(act('Open', 'open'), act('Show in folder', 'folder'), act('Remove', 'remove'));
+      } else {
+        status = d.state === 'cancelled' ? 'Cancelled' : 'Failed';
+        acts.append(act('Retry', 'retry'), act('Remove', 'remove'));
+      }
+      const text = el('div', { className: 'text', title: d.path || d.url },
+        el('div', { className: 't', textContent: fileName(d.path, d.url) }), el('div', { className: 'u', textContent: status }));
+      if (d.state === 'progress' || d.state === 'paused') {
+        const pct = d.total > 0 ? Math.min(100, d.received / d.total * 100) : 30;
+        text.append(el('div', { className: 'bar' }, el('div', { style: `width:${pct}%` })));
+      }
+      if (d.state === 'done') text.ondblclick = () => send({ t: 'dl', i, key: d.key, action: 'open' });
+      return el('div', { className: `row dl ${d.state}` }, text, acts);
+    });
+    if (!rows.length) rows.push(el('div', { className: 'empty', textContent: 'No downloads' }));
+    main.replaceChildren(el('div', { className: 'tools', style: 'justify-content:flex-end' }, clear), ...rows);
+  }
+
+  function renderSettings() {
+    const s = data.settings;
+    const sys = data.system;
+    const set = (key, value) => send({ t: 'set', key, value });
+    const radios = (name, options, current) => options.map(([key, label, desc]) =>
+      el('label', { className: 'opt' },
+        el('input', { type: 'radio', name, checked: key === current, onchange: () => set(name, key) }),
+        el('div', {}, el('div', { textContent: label }), desc ? el('small', { textContent: desc }) : '')));
+    const check = (key, label, desc) => el('label', { className: 'opt' },
+      el('input', { type: 'checkbox', checked: s[key], onchange: (e) => set(key, e.target.checked) }),
+      el('div', {}, el('div', { textContent: label }), el('small', { textContent: desc })));
+    const home = el('input', { type: 'text', value: s.home, spellcheck: false });
+    home.onchange = () => set('home', home.value);
+    main.replaceChildren(
+      el('h3', { textContent: 'Search engine' }), ...radios('search', data.engines.map(([k, n]) => [k, n]), s.search),
+      el('h3', { textContent: 'Home page' }), el('div', { className: 'tools' }, home),
+      el('h3', { textContent: 'Privacy' }),
+      check('adblock', 'Block ads and trackers', 'Uses EasyList and EasyPrivacy. You can still turn it off per site with the shield.'),
+      el('div', { className: 'tools', style: 'margin-top:8px' },
+        el('button', { className: 'btn danger', textContent: 'Clear browsing data…', onclick: () => {
+          if (confirm('Delete history, cookies, cache, saved passwords and site data? You will be signed out of websites.')) send({ t: 'clearData' });
+        } })),
+      el('h3', { textContent: 'Appearance' }),
+      check('bookmarksBar', 'Show bookmarks bar', 'Shows your bookmarks under the address bar.'),
+      el('h3', { textContent: 'Memory' }), ...radios('memory', data.memory, s.memory),
+      el('h3', { textContent: 'Memory limit for open tabs' }),
+      ...data.limits.map((mb) => el('label', { className: 'opt' },
+        el('input', { type: 'radio', name: 'limit', checked: mb === s.memoryLimit, onchange: () => set('memoryLimit', mb) }),
+        el('div', {}, el('div', { textContent: mb === 0 ? 'No limit' : `${mb / 1024} GB` }),
+          mb === 0 ? el('small', { textContent: 'Tabs are unloaded by idle time and the tab counts above only.' }) : ''))),
+      el('small', { className: 'note', textContent: sys.memoryMb
+        ? `Browse Lite is using ${size(sys.memoryMb * 1048576)} now. ${sys.memoryLoad}% of this computer's memory is in use.`
+        : `${sys.memoryLoad}% of this computer's memory is in use.` }),
+      sys.policyFromFlags ? el('small', { className: 'note', textContent: 'Memory options from the command line are in effect until restart.' }) : '',
+      ...systemSection(sys, check),
+    );
+  }
+
+  function systemSection(sys, check) {
+    const btn = (label, t, cls = '') => el('button', { className: `btn ${cls}`, textContent: label, onclick: () => send({ t }) });
+    const line = (text, ...buttons) => el('div', { className: 'row' }, el('div', { className: 'text', textContent: text }), ...buttons);
+    const u = sys.update;
+    const updateText = {
+      idle: `Version ${sys.version}`,
+      checking: `Version ${sys.version} — checking for updates…`,
+      upToDate: `Version ${sys.version} — up to date`,
+      downloading: `Downloading version ${u.detail}…`,
+      ready: `Version ${u.detail} is ready. Restart to finish updating.`,
+      failed: `Version ${sys.version} — update failed: ${u.detail}`,
+      notConfigured: `Version ${sys.version} — this build has no update server`,
+      notInstalled: `Version ${sys.version} — updates apply to the installed copy`,
+    }[u.state];
+    const updateButton = u.state === 'ready' ? btn('Restart', 'restartUpdate')
+      : sys.updateConfigured && sys.installedCopy ? btn('Check now', 'checkUpdate') : '';
+    return [
+      el('h3', { textContent: 'This browser' }),
+      line(sys.isDefault ? 'Browse Lite is your default browser.' : 'Browse Lite is not your default browser.',
+        sys.isDefault ? '' : btn('Make default…', 'makeDefault')),
+      line(sys.installedCopy ? 'Installed for this user, with a Start menu shortcut.'
+        : sys.installed ? 'Installed, but this window runs another copy (for example a development build).'
+        : 'Not installed: running from its build folder.',
+        sys.installedCopy ? '' : btn(sys.installed ? 'Update installed copy' : 'Install', 'install')),
+      line(updateText, updateButton),
+      sys.updateConfigured && sys.installedCopy ? check('autoUpdate', 'Update automatically', 'Checks once a day and installs updates at the next restart.') : '',
+      line(sys.private ? 'This is a private window.' : 'Browse without saving history, cookies or a session.',
+        btn('New private window', 'privateWindow')),
+    ];
+  }
+  send({ t: 'ready' });
+</script>
+</body>
+</html>

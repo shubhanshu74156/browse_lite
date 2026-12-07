@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --bg: #1f2023; --strip: #17181a; --tab: #2b2c30; --tab-active: #3a3b40;
+    --text: #e8e8ea; --muted: #9a9ba1; --accent: #7aa2f7; --input: #2b2c30;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg);
+    color: var(--text); font: 13px "Segoe UI", system-ui, sans-serif; user-select: none; }
+  #tabs { display: flex; gap: 4px; height: 38px; padding: 6px 6px 0; background: var(--strip);
+    overflow-x: auto; scrollbar-width: none; }
+  .tab { display: flex; align-items: center; gap: 6px; min-width: 120px; max-width: 220px; flex: 1 1 180px;
+    padding: 0 6px 0 10px; border-radius: 8px 8px 0 0; background: var(--tab); cursor: default; }
+  .tab.active { background: var(--tab-active); }
+  .tab.pinned { min-width: 44px; max-width: 44px; flex: none; padding: 0 0 0 10px; }
+  .tab.pinned .title, .tab.pinned .x { display: none; }
+  .tab .title { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tab.suspended .title { opacity: .65; }
+  .tab.discarded .title { opacity: .45; font-style: italic; }
+  .tab.crashed .title { color: #f7768e; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+  .dot.live { background: #9ece6a; } .dot.suspended { background: #e0af68; } .dot.discarded { background: #565f89; }
+  .dot.loading { background: none; width: 10px; height: 10px; border: 2px solid var(--accent);
+    border-right-color: transparent; animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .badge { font-size: 11px; color: var(--muted); }
+  .x { width: 20px; height: 20px; border: 0; border-radius: 4px; background: none; color: var(--muted); }
+  .x:hover { background: #ffffff1a; color: var(--text); }
+  #new { flex: none; width: 30px; border: 0; background: none; color: var(--muted); font-size: 18px; border-radius: 6px; }
+  #new:hover { background: #ffffff14; color: var(--text); }
+  #bar { position: relative; display: flex; align-items: center; gap: 4px; height: 44px; padding: 0 8px; background: var(--tab-active); }
+  #bar button { width: 30px; height: 30px; border: 0; border-radius: 6px; background: none; color: var(--text); font-size: 16px; }
+  #bar button:hover:not(:disabled) { background: #ffffff14; }
+  #bar button:disabled { opacity: .3; }
+  #addr { flex: 1; display: flex; align-items: center; height: 30px; padding: 0 4px 0 10px; border: 1px solid transparent;
+    border-radius: 15px; background: var(--input); min-width: 0; }
+  #addr:focus-within { border-color: var(--accent); }
+  #url { flex: 1; min-width: 0; height: 28px; padding: 0 6px; border: 0; background: none;
+    color: var(--text); font: inherit; outline: none; user-select: text; }
+  #sec { flex: none; font-size: 12px; color: var(--muted); white-space: nowrap; }
+  #sec.insecure { color: #e0af68; }
+  #sec:empty { display: none; }
+  #bar #star { width: 24px; height: 24px; font-size: 15px; color: var(--muted); }
+  #bar #star.on { color: #e0af68; }
+  #bar #dl { display: none; position: relative; color: var(--muted); }
+  #bar #dl.show { display: flex; align-items: center; justify-content: center; }
+  #bar #dl.active { color: var(--accent); }
+  #dl svg, #menu svg { width: 18px; height: 18px; fill: currentColor; }
+  #dl-n { position: absolute; right: 0; bottom: 1px; font-size: 9px; font-weight: 700; }
+  #bookmarks { display: none; gap: 2px; height: 30px; padding: 0 8px; align-items: center; overflow: hidden;
+    background: var(--tab-active); border-top: 1px solid #ffffff0d; }
+  #bookmarks.show { display: flex; }
+  #bookmarks button { display: flex; align-items: center; gap: 6px; max-width: 180px; height: 24px; padding: 0 8px;
+    border: 0; border-radius: 6px; background: none; color: var(--text); font: inherit; font-size: 12px; flex: none; }
+  #bookmarks button:hover { background: #ffffff14; }
+  #bookmarks button span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #bookmarks img, .tab img.fav { width: 16px; height: 16px; flex: none; border-radius: 3px; }
+  .favwrap { position: relative; width: 16px; height: 16px; flex: none; display: flex; align-items: center; justify-content: center; }
+  .favwrap .dot { position: absolute; right: -3px; bottom: -3px; width: 7px; height: 7px; border: 1px solid var(--tab); }
+  .favwrap .dot.loading { position: static; border: 2px solid var(--accent); border-right-color: transparent; }
+  .tab.dragging { opacity: .4; }
+  .tab.drop-before { box-shadow: inset 2px 0 0 var(--accent); }
+  .tab.drop-after { box-shadow: inset -2px 0 0 var(--accent); }
+  #shield { display: flex; align-items: center; gap: 4px; width: auto !important; min-width: 30px; padding: 0 8px;
+    font-size: 12px !important; color: var(--muted) !important; }
+  #shield svg { width: 16px; height: 16px; fill: currentColor; }
+  #shield.on { color: #f7768e !important; }
+  #shield.off svg { opacity: .45; }
+  #shield.none { visibility: hidden; }
+  #stats { color: var(--muted); font-size: 12px; white-space: nowrap; padding-left: 6px; }
+  #find { display: none; align-items: center; gap: 2px; padding-left: 6px; }
+  #find.open { display: flex; }
+  #find.open ~ #stats { display: none; }
+  #find-q { width: 180px; height: 28px; padding: 0 10px; border: 1px solid var(--accent); border-radius: 14px;
+    background: var(--input); color: var(--text); font: inherit; outline: none; user-select: text; }
+  #find-q.none { border-color: #f7768e; }
+  #find-n { min-width: 64px; text-align: center; color: var(--muted); font-size: 12px; }
+  #find button { width: 26px !important; height: 26px !important; font-size: 14px !important; }
+  /* Naming a space happens in the toolbar: a prompt() dialog would be cut off by the toolbar's small view. */
+  #namebar { display: none; position: absolute; inset: 0; z-index: 2; align-items: center; gap: 8px; padding: 0 8px;
+    background: var(--tab-active); }
+  #namebar.open { display: flex; }
+  #namebar label { color: var(--muted); white-space: nowrap; }
+  #name-q { flex: 1; min-width: 0; max-width: 360px; height: 30px; padding: 0 12px; border: 1px solid var(--accent); border-radius: 15px;
+    background: var(--input); color: var(--text); font: inherit; outline: none; user-select: text; }
+  #bar #namebar button { width: auto; padding: 0 12px; font-size: 13px; }
+  #bar #namebar #name-ok { background: var(--accent); color: #1f2023; }
+
+  #progress { position: absolute; left: 0; bottom: 0; height: 2px; width: 100%; overflow: hidden; display: none; }
+  #progress.on { display: block; }
+  #progress::after { content: ''; position: absolute; height: 100%; width: 30%; background: var(--accent);
+    animation: slide 1.1s ease-in-out infinite; }
+  @keyframes slide { from { left: -30%; } to { left: 100%; } }
+  /* Private windows: purple, so they are never mistaken for normal ones. */
+  body.private { --bg: #241d33; --strip: #1a1426; --tab: #2f2542; --tab-active: #3d3057; --input: #2f2542; }
+  #space { flex: none; display: flex; align-items: center; gap: 4px; max-width: 150px; height: 28px; margin-top: 2px; padding: 0 8px;
+    border: 0; border-radius: 8px; background: #ffffff0d; color: var(--muted); font: inherit; font-size: 12px; }
+  #space:hover { background: #ffffff1a; color: var(--text); }
+  #space span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #private-badge { display: none; flex: none; align-items: center; height: 28px; margin-top: 2px; padding: 0 10px; border-radius: 8px;
+    background: #7c5cbf; color: #fff; font-size: 12px; font-weight: 600; }
+  body.private #private-badge { display: flex; }
+  #bar .chip { display: none; width: auto; padding: 0 10px; font-size: 12px; white-space: nowrap; }
+  #bar .chip.show { display: block; }
+  #bar #mem { color: #e0af68; }
+  #bar #mem.critical { color: #f7768e; }
+  #bar #update { color: #9ece6a; }
+</style>
+</head>
+<body>
+<div id="tabs"></div>
+<div id="bar">
+  <button id="back" title="Back (Alt+Left)">&#8592;</button>
+  <button id="fwd" title="Forward (Alt+Right)">&#8594;</button>
+  <button id="reload" title="Reload (F5)">&#8635;</button>
+  <div id="addr">
+    <span id="sec"></span>
+    <input id="url" spellcheck="false" autocomplete="off" placeholder="Search or enter address">
+    <button id="star" title="Bookmark this page (Ctrl+D)">&#9734;</button>
+  </div>
+  <button id="shield" class="none"><svg viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg><span id="blocked"></span></button>
+  <div id="find">
+    <input id="find-q" spellcheck="false" autocomplete="off" placeholder="Find in page">
+    <span id="find-n"></span>
+    <button id="find-prev" title="Previous (Shift+Enter)">&#8593;</button>
+    <button id="find-next" title="Next (Enter)">&#8595;</button>
+    <button id="find-close" title="Close (Esc)">&#215;</button>
+  </div>
+  <button id="mem" class="chip"></button>
+  <button id="update" class="chip" title="Restart to finish updating. Your tabs will reopen.">&#8635; Restart to update</button>
+  <span id="stats" title="Tabs holding a running view / a frozen view / no view (only saved data)"></span>
+  <button id="dl" title="Downloads (Ctrl+J)"><svg viewBox="0 0 24 24"><path d="M11 3h2v9.6l3.3-3.3 1.4 1.4L12 16.4l-5.7-5.7 1.4-1.4 3.3 3.3V3zM5 19h14v2H5z"/></svg><span id="dl-n"></span></button>
+  <button id="menu" title="Bookmarks, history, downloads and settings">&#9776;</button>
+  <div id="progress"></div>
+  <div id="namebar">
+    <label id="name-label" for="name-q"></label>
+    <input id="name-q" spellcheck="false" autocomplete="off" maxlength="40">
+    <button id="name-ok">Create</button>
+    <button id="name-cancel">Cancel</button>
+  </div>
+</div>
+<div id="bookmarks"></div>
+<script>
+  const send = (m) => window.ipc.postMessage(JSON.stringify(m));
+  const $ = (id) => document.getElementById(id);
+  const url = $('url');
+  let editing = false;
+  let loading = false;
+
+  $('back').onclick = () => send({ t: 'back' });
+  $('fwd').onclick = () => send({ t: 'forward' });
+  $('reload').onclick = () => send({ t: loading ? 'stop' : 'reload' });
+  $('shield').onclick = () => send({ t: 'shield' });
+  $('star').onclick = () => send({ t: 'bookmark' });
+  $('dl').onclick = () => send({ t: 'panel', s: 'downloads' });
+  $('menu').onclick = () => send({ t: 'panel', s: 'toggle' });
+  $('update').onclick = () => send({ t: 'restartUpdate' });
+  $('mem').onclick = () => send({ t: 'panel', s: 'settings' });
+  // Called from Rust to name a new or renamed space.
+  const namebar = $('namebar'), nameQ = $('name-q');
+  let naming = null;
+  const closeName = () => { namebar.classList.remove('open'); naming = null; };
+  const submitName = () => {
+    const name = nameQ.value.trim();
+    if (!naming || !name) return;
+    send({ t: 'spaceName', kind: naming.kind, name, id: naming.id });
+    closeName();
+  };
+  window.askName = (kind, current, id) => {
+    naming = { kind, id };
+    $('name-label').textContent = { new: 'New space:', rename: 'Rename space:', move: 'Move tab to a new space:' }[kind];
+    $('name-ok').textContent = kind === 'rename' ? 'Rename' : 'Create';
+    nameQ.value = current || '';
+    nameQ.placeholder = kind === 'rename' ? '' : 'For example Work or Personal';
+    namebar.classList.add('open');
+    nameQ.focus(); nameQ.select();
+  };
+  nameQ.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') submitName();
+    if (e.key === 'Escape') closeName();
+  });
+  $('name-ok').onclick = submitName;
+  $('name-cancel').onclick = closeName;
+
+  // ----- tab dragging: drop before or after another tab to reorder -----
+  let dragId = null;
+  const clearDrop = () => document.querySelectorAll('.drop-before,.drop-after').forEach((t) => t.classList.remove('drop-before', 'drop-after'));
+  const dragHandlers = (el, tab, index) => {
+    el.draggable = true;
+    el.ondragstart = (e) => { dragId = tab.id; el.classList.add('dragging'); e.dataTransfer.effectAllowed = 'move'; };
+    el.ondragend = () => { dragId = null; el.classList.remove('dragging'); clearDrop(); };
+    const after = (e) => e.offsetX > el.clientWidth / 2;
+    el.ondragover = (e) => {
+      if (dragId === null || dragId === tab.id) return;
+      e.preventDefault();
+      clearDrop();
+      el.classList.add(after(e) ? 'drop-after' : 'drop-before');
+    };
+    el.ondrop = (e) => {
+      e.preventDefault();
+      if (dragId === null || dragId === tab.id) return;
+      const from = window.lastTabs.findIndex((t) => t.id === dragId);
+      let to = index + (after(e) ? 1 : 0);
+      if (from < to) to -= 1; // the dragged tab leaves its old slot first
+      send({ t: 'move', id: dragId, index: to });
+      clearDrop();
+    };
+  };
+
+  // ----- address bar and suggestions -----
+  const suggest = () => {
+    const r = url.getBoundingClientRect();
+    send({ t: 'suggest', q: url.value, x: r.left, y: r.bottom, w: r.width });
+  };
+  url.addEventListener('focus', () => { editing = true; url.select(); });
+  url.addEventListener('blur', () => {
+    editing = false;
+    // Delayed so a click on a suggestion (in another view) lands first.
+    setTimeout(() => { if (!editing) send({ t: 'suggestHide' }); }, 150);
+  });
+  url.addEventListener('input', suggest);
+  url.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && url.value.trim()) { send({ t: 'nav', url: url.value.trim() }); url.blur(); }
+    else if (e.key === 'Escape') { send({ t: 'suggestHide' }); url.blur(); }
+    else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      send({ t: 'suggestMove', d: e.key === 'ArrowDown' ? 1 : -1 });
+    }
+  });
+
+  // ----- find in page -----
+  const find = $('find'), findQ = $('find-q');
+  const findClose = () => { find.classList.remove('open'); send({ t: 'findClose' }); };
+  findQ.addEventListener('input', () => send({ t: 'find', q: findQ.value }));
+  findQ.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') send({ t: 'findStep', back: e.shiftKey, q: findQ.value });
+    if (e.key === 'Escape') findClose();
+  });
+  $('find-next').onclick = () => send({ t: 'findStep', back: false, q: findQ.value });
+  $('find-prev').onclick = () => send({ t: 'findStep', back: true, q: findQ.value });
+  $('find-close').onclick = findClose;
+  window.openFind = () => {
+    find.classList.add('open'); findQ.focus(); findQ.select();
+    if (findQ.value) send({ t: 'find', q: findQ.value });
+  };
+  window.closeFind = () => find.classList.remove('open');
+  // active is 1-based (0 = none), count -1 = unknown (older WebView2).
+  window.findStatus = (active, count) => {
+    $('find-n').textContent = count < 0 ? '' : count === 0 ? (findQ.value ? 'No matches' : '') : `${active} of ${count}`;
+    findQ.classList.toggle('none', count === 0 && !!findQ.value);
+  };
+
+  document.addEventListener('keydown', (e) => {
+    const browserKey = ['t', 'w', 'l', 'f', 'd', 'h', 'j', 'T', 'O', 'N', 'Tab'].includes(e.key) || /^[1-9]$/.test(e.key);
+    if (e.ctrlKey && !e.altKey && browserKey || e.key === 'F5' || e.altKey && e.key.startsWith('Arrow')) {
+      if (e.altKey && document.activeElement?.tagName === 'INPUT') return; // let Alt+arrows edit text
+      e.preventDefault();
+      send({ t: 'key', k: e.key, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey });
+    }
+  });
+
+  // ----- state from Rust, after every change -----
+  window.render = (s) => {
+    const strip = $('tabs');
+    if (dragId !== null) return setTimeout(() => window.render(s), 300); // don't rebuild mid-drag
+    strip.replaceChildren();
+    document.body.classList.toggle('private', s.private);
+    const badge = document.createElement('span'); badge.id = 'private-badge'; badge.textContent = 'Private';
+    badge.title = 'Private window: pages, cookies, history and downloads list are forgotten when it closes.';
+    const space = document.createElement('button'); space.id = 'space';
+    const spaceName = document.createElement('span'); spaceName.textContent = s.space;
+    space.append(spaceName, '▾');
+    space.title = s.spaces > 1 ? `Space: ${s.space}. Click to switch spaces.` : 'Spaces: keep groups of tabs apart, like Work and Personal';
+    space.onclick = () => { const r = space.getBoundingClientRect(); send({ t: 'spaces', x: r.left, y: r.bottom }); };
+    strip.append(badge, space);
+    window.lastTabs = s.tabs;
+    s.tabs.forEach((tab, index) => {
+      const el = document.createElement('div');
+      el.className = `tab ${tab.state}${tab.active ? ' active' : ''}${tab.pinned ? ' pinned' : ''}${tab.crashed ? ' crashed' : ''}`;
+      el.title = tab.crashed ? `${tab.title}\nThis page crashed. Click Reload to try again.`
+        : `${tab.title}\n${tab.url}\n${tab.state}${tab.mem != null ? ` · ${tab.mem} MB` : ''}${tab.pinned ? ' · pinned' : ''}\nRight-click for more`;
+      const fav = document.createElement('span'); fav.className = 'favwrap';
+      const dot = document.createElement('span'); dot.className = `dot ${tab.loading ? 'loading' : tab.state}`;
+      if (tab.favicon && !tab.loading) {
+        const img = document.createElement('img'); img.className = 'fav'; img.src = tab.favicon;
+        img.onerror = () => img.remove();
+        fav.append(img);
+      }
+      fav.append(dot);
+      const title = document.createElement('span'); title.className = 'title';
+      title.textContent = (tab.crashed ? '⚠ ' : '') + (tab.title || tab.url);
+      el.append(fav, title);
+      dragHandlers(el, tab, index);
+      if (tab.media) { const b = document.createElement('span'); b.className = 'badge'; b.textContent = '♪'; el.append(b); }
+      const x = document.createElement('button'); x.className = 'x'; x.textContent = '×'; x.title = 'Close (Ctrl+W)';
+      x.onclick = (e) => { e.stopPropagation(); send({ t: 'close', id: tab.id }); };
+      el.append(x);
+      el.onmousedown = (e) => { if (e.button === 1) { e.preventDefault(); send({ t: 'close', id: tab.id }); } };
+      el.onclick = () => send({ t: 'activate', id: tab.id });
+      el.oncontextmenu = (e) => { e.preventDefault(); send({ t: 'tabMenu', id: tab.id }); };
+      strip.append(el);
+    });
+    const plus = document.createElement('button'); plus.id = 'new'; plus.textContent = '+'; plus.title = 'New tab (Ctrl+T)';
+    plus.onclick = () => send({ t: 'new' });
+    strip.append(plus);
+    strip.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+
+    if (!editing) url.value = s.url === 'about:blank' ? '' : s.url;
+    if (s.focusUrl) url.focus();
+
+    loading = s.loading;
+    $('progress').classList.toggle('on', s.loading);
+    const reload = $('reload');
+    reload.innerHTML = s.loading ? '&#215;' : '&#8635;';
+    reload.title = s.loading ? 'Stop (Esc)' : 'Reload (F5)';
+    $('back').disabled = !s.canBack;
+    $('fwd').disabled = !s.canForward;
+
+    const shield = $('shield');
+    shield.className = s.shield;
+    $('blocked').textContent = s.shield === 'on' && s.blocked ? s.blocked : '';
+    shield.title = {
+      on: `Ad blocker: ${s.blocked} ads and trackers blocked on this page.\nClick to turn it off for this site.`,
+      off: 'Ad blocker is off for this site. Click to turn it back on.',
+      loading: 'Ad blocker: downloading filter lists…',
+      none: '',
+    }[s.shield];
+    const mem = $('mem');
+    mem.classList.toggle('show', !!s.pressure);
+    mem.classList.toggle('critical', s.pressure === 'critical');
+    mem.textContent = s.pressure === 'critical' ? '⚠ Memory very low' : '⚠ Memory low';
+    mem.title = `${s.memoryLoad}% of this computer\x27s memory is in use, so Browse Lite is unloading background tabs.
+They reload when you open them. Click for memory settings.`;
+    $('update').classList.toggle('show', !!s.updateReady);
+    $('stats').textContent = `● ${s.live} live · ${s.suspended} frozen · ${s.discarded} unloaded`;
+
+    // Security: padlock for https, a warning for plain http.
+    const sec = $('sec');
+    const scheme = s.url.split(':')[0];
+    sec.textContent = editing ? '' : scheme === 'https' ? '🔒' : scheme === 'http' ? '⚠ Not secure' : scheme === 'file' ? 'File' : '';
+    sec.className = scheme === 'http' ? 'insecure' : '';
+    sec.title = scheme === 'https' ? 'Connection is secure (HTTPS)'
+      : scheme === 'http' ? 'Your connection to this site is not encrypted. Don\'t enter passwords or card details.' : '';
+
+    const star = $('star');
+    star.style.visibility = /^(https?|file):/.test(s.url) ? 'visible' : 'hidden';
+    star.classList.toggle('on', s.bookmarked);
+    star.innerHTML = s.bookmarked ? '&#9733;' : '&#9734;';
+    star.title = s.bookmarked ? 'Remove bookmark (Ctrl+D)' : 'Bookmark this page (Ctrl+D)';
+
+    const dl = $('dl');
+    dl.classList.toggle('show', s.downloads.show);
+    dl.classList.toggle('active', s.downloads.active > 0);
+    $('dl-n').textContent = s.downloads.active > 0 ? (s.downloads.percent >= 0 ? `${s.downloads.percent}%` : s.downloads.active) : '';
+
+    const bar = $('bookmarks');
+    bar.classList.toggle('show', s.bar !== null);
+    bar.replaceChildren(...(s.bar || []).map((b) => {
+      const btn = document.createElement('button');
+      btn.title = `${b.title}\n${b.url}`;
+      if (b.favicon) { const img = document.createElement('img'); img.src = b.favicon; img.onerror = () => img.remove(); btn.append(img); }
+      const t = document.createElement('span'); t.textContent = b.title || b.url; btn.append(t);
+      btn.onclick = (e) => send({ t: 'open', url: b.url, newTab: e.ctrlKey });
+      btn.onauxclick = (e) => { if (e.button === 1) send({ t: 'open', url: b.url, newTab: true }); };
+      btn.oncontextmenu = (e) => { e.preventDefault(); if (confirm(`Remove bookmark "${b.title || b.url}"?`)) send({ t: 'bmRemove', url: b.url }); };
+      return btn;
+    }));
+  };
+  send({ t: 'ready' });
+</script>
+</body>
+</html>
