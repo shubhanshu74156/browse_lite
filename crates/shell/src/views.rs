@@ -698,7 +698,11 @@ pub fn capture(view: &WebView, id: TabId, proxy: EventLoopProxy<UserEvent>) -> b
             Ok(())
         }));
         view.webview()
-            .CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG, &stream, &done)
+            .CapturePreview(
+                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
+                &stream,
+                &done,
+            )
             .is_ok()
     }
 }

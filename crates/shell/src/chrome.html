@@ -253,7 +253,7 @@
     const r = url.getBoundingClientRect();
     send({ t: 'suggest', q: url.value, x: r.left, y: r.bottom, w: r.width });
   };
-  url.addEventListener('focus', () => { editing = true; url.select(); });
+  url.addEventListener('focus', () => { editing = true; url.select(); send({ t: 'suggestWarm' }); });
   url.addEventListener('blur', () => {
     editing = false;
     // Delayed so a click on a suggestion (in another view) lands first.
