@@ -12,6 +12,7 @@
 mod blocker;
 mod storage;
 mod system;
+mod ui;
 mod update;
 mod views;
 
@@ -34,7 +35,8 @@ use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event::{Event as WinEvent, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Fullscreen, Window, WindowBuilder};
-use wry::{Rect, WebContext, WebView, WebViewBuilder};
+use ui::OnDemand;
+use wry::{Rect, WebContext, WebView};
 
 /// Height of the tab strip plus toolbar, in logical pixels (matches chrome.html).
 const TOOLBAR_HEIGHT: f64 = 82.0;
@@ -126,15 +128,15 @@ struct App {
     chrome: WebView,
     chrome_ready: bool,
     /// Address-bar suggestions; a separate view so it can overlap the page.
-    popup: WebView,
+    popup: OnDemand,
     /// Library panel; also a separate view, sliding over the page's right side.
-    panel: WebView,
-    panel_ready: bool,
+    panel: OnDemand,
     /// The new-tab page: a search box and the bookmarks, shown over an empty tab.
-    home: WebView,
-    home_ready: bool,
-    /// The empty tab the new-tab page is shown for, if any.
+    home: OnDemand,
+    /// The tab the new-tab page is shown for (or waits to be, while it loads), if any.
     home_shown: Option<TabId>,
+    /// The new-tab page has to be put back on top of the views when it is next shown.
+    home_raise: bool,
     /// Put the cursor in the new-tab page's search box once it is shown and ready.
     focus_home: bool,
     /// Ctrl+T over a page: the new-tab search is shown over this tab, its page blurred
@@ -274,52 +276,25 @@ fn run() -> Result<(), String> {
     blocker.set_enabled(settings.adblock);
     blocker.refresh_in_background(proxy.clone());
 
-    let ipc_view = |context: &mut WebContext,
-                    html: &str,
-                    visible: bool,
-                    wrap: fn(String) -> UserEvent|
-     -> Result<WebView, String> {
-        let p = proxy.clone();
-        WebViewBuilder::new_with_web_context(context)
-            .with_html(html)
-            .with_visible(visible)
-            .with_focused(false)
-            .with_ipc_handler(move |req| {
-                let _ = p.send_event(wrap(req.body().clone()));
-            })
-            .build_as_child(&window)
-            .map_err(|e| {
-                format!("could not start WebView2: {e}\n\nInstall the WebView2 Runtime from https://go.microsoft.com/fwlink/p/?LinkId=2124703")
-            })
-    };
-    let chrome = ipc_view(
+    // The toolbar is always shown; the browser's other pages are loaded when needed.
+    let chrome = ui::build(
         &mut context,
+        &window,
+        &proxy,
         include_str!("chrome.html"),
         true,
         UserEvent::Chrome,
     )?;
-    let popup = ipc_view(
-        &mut context,
-        include_str!("suggest.html"),
-        false,
-        UserEvent::Popup,
-    )?;
-    let panel = ipc_view(
-        &mut context,
-        include_str!("panel.html"),
-        false,
-        UserEvent::Panel,
-    )?;
     views::on_crash(&chrome, proxy.clone(), || UserEvent::ToolbarCrashed);
-    views::on_crash(&popup, proxy.clone(), || UserEvent::PopupCrashed);
-    let home = ipc_view(
-        &mut context,
-        include_str!("newtab.html"),
-        false,
-        UserEvent::Home,
-    )?;
-    views::on_crash(&panel, proxy.clone(), || UserEvent::PanelCrashed);
-    views::on_crash(&home, proxy.clone(), || UserEvent::HomeCrashed);
+    let popup = OnDemand::new(include_str!("suggest.html"), UserEvent::Popup, || {
+        UserEvent::PopupCrashed
+    });
+    let panel = OnDemand::new(include_str!("panel.html"), UserEvent::Panel, || {
+        UserEvent::PanelCrashed
+    });
+    let home = OnDemand::new(include_str!("newtab.html"), UserEvent::Home, || {
+        UserEvent::HomeCrashed
+    });
 
     // A private window keeps no history, session or download list on disk.
     let saved = |name: &str| if args.private { None } else { in_data(name) };
@@ -329,10 +304,9 @@ fn run() -> Result<(), String> {
         chrome_ready: false,
         popup,
         panel,
-        panel_ready: false,
         home,
-        home_ready: false,
         home_shown: None,
+        home_raise: false,
         focus_home: false,
         summon: None,
         summon_pending: None,
@@ -603,9 +577,7 @@ impl App {
             let _ = v.set_visible(*tab == id);
         }
         // The panel must stay above the newly shown page.
-        if self.panel_open.is_some() {
-            views::bring_to_front(&self.panel);
-        }
+        self.panel.raise();
         let blank = self.core.tab(id).is_some_and(|t| t.url == NEW_TAB);
         if blank {
             self.focus_home = true;
@@ -757,6 +729,13 @@ impl App {
     fn tick(&mut self) {
         self.dispatch(Event::Tick);
         self.history.save();
+        // Close the browser's own pages that have been hidden a while (the new-tab
+        // page only when no empty tab shows it).
+        self.popup.release_if_idle();
+        self.panel.release_if_idle();
+        if self.home_shown.is_none() {
+            self.home.release_if_idle();
+        }
         if !self.views.is_empty() {
             system::memory::measure(
                 self.views.iter().map(|(id, v)| (*id, v)),
@@ -829,7 +808,12 @@ impl App {
             }
             UserEvent::Popup(json) => {
                 let msg: Value = serde_json::from_str(&json).unwrap_or_default();
-                if msg["t"] == "pick"
+                if msg["t"] == "ready" {
+                    self.popup.set_ready();
+                    if self.popup_open {
+                        self.popup.show();
+                    }
+                } else if msg["t"] == "pick"
                     && let Some(row) = msg["i"].as_u64().and_then(|i| self.rows.get(i as usize))
                 {
                     let url = row.url.clone();
@@ -925,18 +909,22 @@ impl App {
                 self.chrome_ready = false;
                 let _ = self.chrome.load_html(include_str!("chrome.html"));
             }
+            // A crashed page of the browser's own is closed, and loaded afresh when needed.
             UserEvent::PopupCrashed => {
                 self.hide_suggestions();
-                let _ = self.popup.load_html(include_str!("suggest.html"));
+                self.popup.unload();
             }
             UserEvent::PanelCrashed => {
-                self.panel_ready = false;
-                let _ = self.panel.load_html(include_str!("panel.html"));
+                let open = self.panel_open.take();
+                self.panel.unload();
+                if let Some(section) = open {
+                    self.open_panel(&section);
+                }
             }
             UserEvent::HomeCrashed => {
-                self.home_ready = false;
-                let _ = self.home.load_html(include_str!("newtab.html"));
-                // The reloaded page has lost the overlay's picture: close the overlay.
+                self.home.unload();
+                self.home_shown = None;
+                // The new page won't have the overlay's picture: close the overlay.
                 self.summon = None;
                 self.render();
             }
@@ -1150,6 +1138,11 @@ impl App {
                 }
             }
             Some("suggestHide") => self.hide_suggestions(),
+            // The address bar got the cursor: load the suggestions page before the first key.
+            Some("suggestWarm") => {
+                self.popup
+                    .load(&mut self.context, &self.window, &self.proxy);
+            }
             Some("new") => self.summon_new_tab(),
             // The window frame, drawn by the tab strip.
             Some("winMin") => self.window.set_minimized(true),
@@ -1902,18 +1895,22 @@ impl App {
         self.panel_section = section.to_string();
         let was_open = self.panel_open.is_some();
         self.panel_open = Some(section.to_string());
+        self.panel
+            .load(&mut self.context, &self.window, &self.proxy);
         self.place_panel();
-        if !was_open {
-            views::bring_to_front(&self.panel);
-            let _ = self.panel.set_visible(true);
+        // A panel still loading is shown when its page reports ready.
+        if self.panel.is_ready() {
+            if !was_open {
+                self.panel.show();
+            }
+            self.panel.focus();
+            self.load_panel();
         }
-        let _ = self.panel.focus();
-        self.load_panel();
     }
 
     fn close_panel(&mut self) {
         if self.panel_open.take().is_some() {
-            let _ = self.panel.set_visible(false);
+            self.panel.hide();
             self.focus_content();
         }
     }
@@ -1925,17 +1922,18 @@ impl App {
             .to_logical::<f64>(self.window.scale_factor());
         let width = PANEL_WIDTH.min(size.width * 0.9);
         let top = self.chrome_height;
-        let _ = self.panel.set_bounds(Rect {
+        self.panel.set_bounds(Rect {
             position: LogicalPosition::new(size.width - width, top).into(),
             size: LogicalSize::new(width, (size.height - top).max(0.0)).into(),
         });
     }
 
     /// Sends the open section's data to the panel.
-    fn load_panel(&self) {
-        let Some(section) = self.panel_open.as_deref().filter(|_| self.panel_ready) else {
+    fn load_panel(&mut self) {
+        let Some(section) = self.panel_open.clone().filter(|_| self.panel.is_ready()) else {
             return;
         };
+        let section = section.as_str();
         let data = match section {
             "bookmarks" => json!({ "items": self.bookmarks.to_json() }),
             "history" => {
@@ -1957,17 +1955,20 @@ impl App {
             }),
             _ => return,
         };
-        let _ = self
-            .panel
-            .evaluate_script(&format!("load({}, {data})", Value::from(section)));
+        self.panel
+            .eval(&format!("load({}, {data})", Value::from(section)));
     }
 
     fn panel_message(&mut self, msg: &Value) -> bool {
         let s = |k: &str| msg[k].as_str().unwrap_or("").to_string();
         match msg["t"].as_str() {
             Some("ready") => {
-                self.panel_ready = true;
-                self.load_panel();
+                self.panel.set_ready();
+                if self.panel_open.is_some() {
+                    self.panel.show();
+                    self.panel.focus();
+                    self.load_panel();
+                }
             }
             Some("close") => self.close_panel(),
             Some("section") => self.open_panel(&s("s")),
@@ -2142,48 +2143,49 @@ impl App {
             self.fullscreen.is_none() && self.core.tab(*id).is_some_and(|t| t.url == NEW_TAB)
         });
         let want = blank.or(self.summon);
+        if want.is_some() && !self.home.is_loaded() {
+            self.home.load(&mut self.context, &self.window, &self.proxy);
+            self.home.set_bounds(self.content_bounds());
+            self.load_home();
+        }
         if want != self.home_shown {
-            if want.is_some() {
-                // Each empty tab starts with an empty search box (the overlay was already
-                // set up by `show_summon`). The tab's own blank view may have just been
-                // created above this one, so come back on top, under the panel and the
-                // address-bar suggestions.
-                if blank.is_some() {
-                    let _ = self.home.evaluate_script("window.reset && reset()");
-                }
-                views::bring_to_front(&self.home);
-                if self.panel_open.is_some() {
-                    views::bring_to_front(&self.panel);
-                }
-                if self.popup_open {
-                    views::bring_to_front(&self.popup);
-                }
-                if self.home_shown.is_none() {
-                    let _ = self.home.set_visible(true);
-                }
-            } else {
-                let _ = self.home.set_visible(false);
+            // Each empty tab starts with an empty search box (the overlay was already
+            // set up by `show_summon`).
+            if blank.is_some() {
+                self.home.eval("window.reset && reset()");
+            }
+            if want.is_none() {
+                self.home.hide();
             }
             self.home_shown = want;
+            self.home_raise = want.is_some();
         }
-        if want.is_none() {
+        let Some(_) = want else {
             self.focus_home = false;
-        } else if self.focus_home && self.home_ready {
+            return;
+        };
+        if !self.home.is_ready() {
+            return; // shown once its page has loaded (see `home_message`)
+        }
+        if self.home_raise {
+            // The tab's own blank view may have just been created above this one, so come
+            // back on top, under the panel and the address-bar suggestions.
+            self.home_raise = false;
+            self.home.show();
+            self.panel.raise();
+            self.popup.raise();
+        }
+        if self.focus_home {
             self.focus_home = false;
-            let _ = self.home.focus();
-            let _ = self
-                .home
-                .evaluate_script("window.focusSearch && focusSearch()");
+            self.home.focus();
+            self.home.eval("window.focusSearch && focusSearch()");
         }
     }
 
     /// Sends the bookmarks to the new-tab page.
-    fn load_home(&self) {
-        if !self.home_ready {
-            return;
-        }
+    fn load_home(&mut self) {
         let data = json!({ "bookmarks": self.bookmarks.to_json(), "private": self.private });
-        let _ = self.home.evaluate_script(&format!("init({data})"));
+        self.home.eval(&format!("init({data})"));
     }
 
     /// Ctrl+T or the + button: opens the new-tab search over the current page, which is
@@ -2199,10 +2201,16 @@ impl App {
             self.render();
             return;
         }
-        if self.fullscreen.is_some() || !self.home_ready {
+        if self.fullscreen.is_some() {
             return self.new_tab();
         }
         self.hide_suggestions();
+        // Start loading the page now, so it is ready by the time the picture is.
+        if !self.home.is_loaded() {
+            self.home.load(&mut self.context, &self.window, &self.proxy);
+            self.home.set_bounds(self.content_bounds());
+            self.load_home();
+        }
         let started = self
             .views
             .get(&id)
@@ -2219,7 +2227,7 @@ impl App {
         let shot = jpeg.map_or(Value::Null, |b| {
             Value::from(format!("data:image/jpeg;base64,{}", base64(b)))
         });
-        let _ = self.home.evaluate_script(&format!("summon({shot})"));
+        self.home.eval(&format!("summon({shot})"));
         self.summon = Some(id);
         self.focus_home = true;
         self.render();
@@ -2258,8 +2266,8 @@ impl App {
         let new_tab = msg["newTab"].as_bool().unwrap_or(false);
         match msg["t"].as_str() {
             Some("ready") => {
-                self.home_ready = true;
-                self.load_home();
+                // Runs what was sent while it loaded (bookmarks, the overlay's picture).
+                self.home.set_ready();
                 if self.home_shown.is_some() {
                     self.focus_home = true;
                 }
@@ -2268,9 +2276,8 @@ impl App {
             Some("query") => {
                 let q = msg["q"].as_str().unwrap_or("").trim();
                 let rows = rows_json(&self.suggestion_rows(q));
-                let _ = self
-                    .home
-                    .evaluate_script(&format!("results({}, {rows})", Value::from(q)));
+                self.home
+                    .eval(&format!("results({}, {rows})", Value::from(q)));
             }
             Some("go") => {
                 let url = match (msg["url"].as_str(), msg["q"].as_str()) {
@@ -2329,15 +2336,17 @@ impl App {
         self.rows = self.suggestion_rows(q);
         self.selected = 0;
         let height = self.rows.len() as f64 * SUGGEST_ROW_HEIGHT + 10.0;
-        let _ = self.popup.set_bounds(Rect {
+        self.popup
+            .load(&mut self.context, &self.window, &self.proxy);
+        self.popup.set_bounds(Rect {
             position: LogicalPosition::new(x, y + 4.0).into(),
             size: LogicalSize::new(width.max(300.0), height).into(),
         });
         self.paint_suggestions();
-        if !self.popup_open {
-            self.popup_open = true;
-            views::bring_to_front(&self.popup);
-            let _ = self.popup.set_visible(true);
+        self.popup_open = true;
+        // A popup still loading is shown when its page reports ready.
+        if !self.popup.is_shown() {
+            self.popup.show();
         }
     }
 
@@ -2381,18 +2390,14 @@ impl App {
         rows
     }
 
-    fn paint_suggestions(&self) {
+    fn paint_suggestions(&mut self) {
         let rows = rows_json(&self.rows);
-        let _ = self
-            .popup
-            .evaluate_script(&format!("show({rows}, {})", self.selected));
+        self.popup.eval(&format!("show({rows}, {})", self.selected));
     }
 
     fn hide_suggestions(&mut self) {
-        if self.popup_open {
-            self.popup_open = false;
-            let _ = self.popup.set_visible(false);
-        }
+        self.popup_open = false;
+        self.popup.hide();
         self.rows.clear();
         self.selected = 0;
     }
@@ -2440,7 +2445,7 @@ impl App {
         for v in self.views.values() {
             let _ = v.set_bounds(bounds);
         }
-        let _ = self.home.set_bounds(bounds);
+        self.home.set_bounds(bounds);
         if self.panel_open.is_some() {
             self.place_panel();
         }
