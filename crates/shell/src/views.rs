@@ -659,6 +659,55 @@ pub fn stop(view: &WebView) {
     let _ = unsafe { view.webview().Stop() };
 }
 
+/// Takes a JPEG picture of what the view shows; it arrives as `UserEvent::Captured`.
+/// Returns false when the capture could not be started.
+#[cfg(windows)]
+pub fn capture(view: &WebView, id: TabId, proxy: EventLoopProxy<UserEvent>) -> bool {
+    use webview2_com::CapturePreviewCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use windows::Win32::System::Com::STREAM_SEEK_SET;
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    use wry::WebViewExtWindows;
+
+    // SAFETY: COM calls on the UI thread that owns this WebView2; the stream is kept
+    // alive by the completion handler until it has been read.
+    unsafe {
+        let Some(stream) = SHCreateMemStream(None) else {
+            return false;
+        };
+        let s = stream.clone();
+        let done = CapturePreviewCompletedHandler::create(Box::new(move |result| {
+            let bytes = result.ok().and_then(|_| {
+                s.Seek(0, STREAM_SEEK_SET, None).ok()?;
+                let mut out = Vec::new();
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let mut read = 0u32;
+                    let hr = s.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut read));
+                    if hr.is_err() {
+                        return None;
+                    }
+                    if read == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..read as usize]);
+                }
+                (!out.is_empty()).then_some(out)
+            });
+            let _ = proxy.send_event(UserEvent::Captured(id, bytes));
+            Ok(())
+        }));
+        view.webview()
+            .CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG, &stream, &done)
+            .is_ok()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn capture(_: &WebView, _: TabId, _: EventLoopProxy<UserEvent>) -> bool {
+    false
+}
+
 /// Puts the view above its sibling views (for the address-bar suggestions popup).
 #[cfg(windows)]
 pub fn bring_to_front(view: &WebView) {

@@ -10,8 +10,21 @@
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg);
     color: var(--text); font: 13px "Segoe UI", system-ui, sans-serif; user-select: none; }
-  #tabs { display: flex; gap: 4px; height: 38px; padding: 6px 6px 0; background: var(--strip);
+  #top { position: relative; display: flex; height: 38px; background: var(--strip); }
+  #tabs { flex: 1; min-width: 0; display: flex; gap: 4px; height: 38px; padding: 6px 6px 0;
     overflow-x: auto; scrollbar-width: none; }
+  /* Window buttons: there is no title bar, and these only show while the mouse is over them. */
+  /* Always some empty strip to grab, even when the tabs fill the rest. */
+  #drag { flex: none; width: 40px; }
+  #winctl { flex: none; display: flex; opacity: 0; transition: opacity .15s; }
+  #winctl:hover { opacity: 1; }
+  #winctl button { width: 46px; height: 32px; border: 0; background: none; color: var(--text); }
+  #winctl button:hover { background: #ffffff1a; }
+  #winctl #win-close:hover { background: #e81123; color: #fff; }
+  #winctl svg { width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1; }
+  /* The top edge resizes the window (the other edges are handled by Windows). */
+  #grip { position: absolute; left: 0; right: 0; top: 0; height: 4px; cursor: ns-resize; z-index: 3; }
+  body.maximized #grip { display: none; }
   .tab { display: flex; align-items: center; gap: 6px; min-width: 120px; max-width: 220px; flex: 1 1 180px;
     padding: 0 6px 0 10px; border-radius: 8px 8px 0 0; background: var(--tab); cursor: default; }
   .tab.active { background: var(--tab-active); }
@@ -111,7 +124,16 @@
 </style>
 </head>
 <body>
-<div id="tabs"></div>
+<div id="top">
+  <div id="tabs"></div>
+  <div id="drag"></div>
+  <div id="winctl">
+    <button id="win-min" title="Minimize"><svg viewBox="0 0 10 10"><path d="M0 5.5h10"/></svg></button>
+    <button id="win-max" title="Maximize"><svg viewBox="0 0 10 10"><path d="M.5.5h9v9h-9z"/></svg></button>
+    <button id="win-close" title="Close"><svg viewBox="0 0 10 10"><path d="M0 0l10 10M10 0 0 10"/></svg></button>
+  </div>
+  <div id="grip"></div>
+</div>
 <div id="bar">
   <button id="back" title="Back (Alt+Left)">&#8592;</button>
   <button id="fwd" title="Forward (Alt+Right)">&#8594;</button>
@@ -184,6 +206,22 @@
   });
   $('name-ok').onclick = submitName;
   $('name-cancel').onclick = closeName;
+
+  // ----- window frame -----
+  $('win-min').onclick = () => send({ t: 'winMin' });
+  $('win-max').onclick = () => send({ t: 'winMax' });
+  $('win-close').onclick = () => send({ t: 'winClose' });
+  $('grip').onmousedown = (e) => { if (e.button === 0) { e.preventDefault(); send({ t: 'winResizeTop' }); } };
+  // Empty space in the tab strip moves the window; a double-click maximizes or restores it.
+  // (Moving takes over the mouse, so the second click of a double-click is caught here.)
+  let lastDown = 0;
+  $('top').addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || !['top', 'tabs', 'drag'].includes(e.target.id)) return;
+    e.preventDefault();
+    const now = Date.now();
+    if (now - lastDown < 400) { lastDown = 0; send({ t: 'winMax' }); }
+    else { lastDown = now; send({ t: 'winDrag' }); }
+  });
 
   // ----- tab dragging: drop before or after another tab to reorder -----
   let dragId = null;
@@ -268,6 +306,12 @@
     if (dragId !== null) return setTimeout(() => window.render(s), 300); // don't rebuild mid-drag
     strip.replaceChildren();
     document.body.classList.toggle('private', s.private);
+    document.body.classList.toggle('maximized', s.maximized);
+    const max = $('win-max');
+    max.title = s.maximized ? 'Restore' : 'Maximize';
+    max.innerHTML = s.maximized
+      ? '<svg viewBox="0 0 10 10"><path d="M.5 2.5h7v7h-7zM2.5 2.5V.5h7v7h-2"/></svg>'
+      : '<svg viewBox="0 0 10 10"><path d="M.5.5h9v9h-9z"/></svg>';
     const badge = document.createElement('span'); badge.id = 'private-badge'; badge.textContent = 'Private';
     badge.title = 'Private window: pages, cookies, history and downloads list are forgotten when it closes.';
     const space = document.createElement('button'); space.id = 'space';

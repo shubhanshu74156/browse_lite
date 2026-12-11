@@ -29,6 +29,9 @@ runs short of memory, the browser gives memory back on its own.
 - Tabs: drag to reorder, pin, duplicate, reopen closed tabs, and a right-click menu.
 - **Spaces**: separate groups of tabs (for example Work and Personal), with a switcher
   in the tab strip.
+- Ctrl+T opens a search box over the current page, which blurs behind it, with your
+  bookmarks below. As you type, the bookmarks give way to search results; what you pick
+  opens in a new tab. Esc or a click outside closes it.
 - Address bar with suggestions from history and bookmarks, and a choice of search engine.
 - Built-in ad and tracker blocker (EasyList and EasyPrivacy), which you can turn off
   per site.

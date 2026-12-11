@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --base: #121316; --glass: rgba(255, 255, 255, .07); --glass-hi: rgba(255, 255, 255, .12);
+    --edge: rgba(255, 255, 255, .12); --text: #eceef2; --muted: #a0a3ad; --accent: #7aa2f7;
+    --blob1: #3b5bdb; --blob2: #9c36b5; --blob3: #0ca678;
+  }
+  body.private { --base: #17111f; --blob1: #6741d9; --blob2: #ae3ec9; --blob3: #5f3dc4; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--base); color: var(--text);
+    font: 14px "Segoe UI", system-ui, sans-serif; user-select: none; }
+
+  /* The blurred backdrop: soft color fields behind frosted glass. Static, so it costs nothing once drawn. */
+  #backdrop { position: fixed; inset: -20%; filter: blur(110px) saturate(130%); opacity: .55; pointer-events: none; }
+  #backdrop i { position: absolute; border-radius: 50%; }
+  #backdrop i:nth-child(1) { width: 55vw; height: 55vw; left: 5%; top: 0; background: var(--blob1); }
+  #backdrop i:nth-child(2) { width: 45vw; height: 45vw; right: 5%; top: 15%; background: var(--blob2); }
+  #backdrop i:nth-child(3) { width: 40vw; height: 40vw; left: 35%; bottom: 0; background: var(--blob3); opacity: .7; }
+  /* Ctrl+T over a page: that page's picture, frosted (blurred, not darkened), instead of the color fields. */
+  #shot { display: none; position: fixed; inset: 0; background: center / 100% 100% no-repeat;
+    filter: blur(16px) saturate(1.3); transform: scale(1.06); pointer-events: none; }
+  body.summoned #shot { display: block; }
+  body.summoned #backdrop { display: none; }
+  body.summoned main { animation: rise .16s ease-out; }
+  /* A light frost instead of the dark vignette, so the page shows through in its own colors. */
+  body.summoned #veil { background: rgba(255, 255, 255, .06); }
+  /* Over a light page white text needs a darker glass to stay readable. */
+  body.summoned #search { background: rgba(28, 29, 34, .55); }
+  body.summoned .mark .tile { background: rgba(28, 29, 34, .45); }
+  body.summoned .mark .name { color: var(--text); text-shadow: 0 1px 3px rgba(0, 0, 0, .6); }
+  body.summoned #empty { color: var(--text); text-shadow: 0 1px 3px rgba(0, 0, 0, .6); }
+  @keyframes rise { from { opacity: 0; transform: translateY(8px) scale(.98); } }
+  #veil { position: fixed; inset: 0; background: radial-gradient(ellipse at center, transparent 0, rgba(0,0,0,.35) 100%); pointer-events: none; }
+
+  main { position: relative; display: flex; flex-direction: column; align-items: center;
+    padding: 24vh 24px 24px; height: 100%; }
+  #box { position: relative; width: min(640px, 100%); }
+  #search { display: flex; align-items: center; gap: 12px; height: 56px; padding: 0 18px;
+    border: 1px solid var(--edge); border-radius: 18px; background: var(--glass);
+    backdrop-filter: blur(28px) saturate(150%); box-shadow: 0 12px 40px rgba(0,0,0,.35);
+    transition: border-color .15s, border-radius .15s; }
+  #search:focus-within { border-color: rgba(122, 162, 247, .7); }
+  body.typing #search { border-radius: 18px 18px 0 0; }
+  #search svg { width: 20px; height: 20px; fill: var(--muted); flex: none; }
+  #q { flex: 1; min-width: 0; height: 100%; border: 0; background: none; color: var(--text);
+    font: inherit; font-size: 17px; outline: none; user-select: text; }
+  #q::placeholder { color: var(--muted); }
+
+  /* Search results replace the bookmarks while there is text in the box. */
+  #results { display: none; position: absolute; left: 0; right: 0; top: 56px; padding: 6px;
+    border: 1px solid var(--edge); border-top: 0; border-radius: 0 0 18px 18px; background: rgba(30, 31, 36, .72);
+    backdrop-filter: blur(28px) saturate(150%); box-shadow: 0 18px 40px rgba(0,0,0,.4); }
+  body.typing #results:not(:empty) { display: block; }
+  .row { display: flex; align-items: center; gap: 12px; height: 40px; padding: 0 12px; border-radius: 10px; cursor: default; }
+  .row.sel { background: var(--glass-hi); }
+  .row .ic { width: 18px; flex: none; text-align: center; color: var(--muted); }
+  .row .t { flex: 0 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .u { flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--accent); font-size: 13px; }
+  .row .u.dim { color: var(--muted); }
+
+  #marks { display: flex; flex-wrap: wrap; justify-content: center; gap: 18px 14px; width: min(760px, 100%);
+    margin-top: 44px; overflow-y: auto; scrollbar-width: none; }
+  body.typing #marks { visibility: hidden; }
+  .mark { display: flex; flex-direction: column; align-items: center; gap: 8px; width: 88px; padding: 6px 0;
+    border: 0; border-radius: 14px; background: none; color: var(--text); font: inherit; cursor: default; }
+  .mark .tile { display: flex; align-items: center; justify-content: center; width: 56px; height: 56px;
+    border: 1px solid var(--edge); border-radius: 16px; background: var(--glass);
+    backdrop-filter: blur(20px); transition: transform .12s, background .12s; }
+  .mark:hover .tile { background: var(--glass-hi); transform: translateY(-2px); }
+  .mark img { width: 26px; height: 26px; border-radius: 5px; }
+  .mark .letter { font-size: 22px; font-weight: 600; }
+  .mark .name { width: 100%; font-size: 12px; text-align: center; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; color: var(--muted); }
+  .mark:hover .name { color: var(--text); }
+  #empty { margin-top: 44px; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<div id="backdrop"><i></i><i></i><i></i></div>
+<div id="shot"></div>
+<div id="veil"></div>
+<main>
+  <div id="box">
+    <div id="search">
+      <svg viewBox="0 0 24 24"><path d="M10 3a7 7 0 0 1 5.6 11.2l5.1 5.1-1.4 1.4-5.1-5.1A7 7 0 1 1 10 3zm0 2a5 5 0 1 0 0 10 5 5 0 0 0 0-10z"/></svg>
+      <input id="q" spellcheck="false" autocomplete="off" placeholder="Search or enter address">
+    </div>
+    <div id="results"></div>
+  </div>
+  <div id="marks"></div>
+  <div id="empty" hidden>Bookmarks you add with Ctrl+D show up here.</div>
+</main>
+<script>
+  const send = (m) => window.ipc.postMessage(JSON.stringify(m));
+  const $ = (id) => document.getElementById(id);
+  const q = $('q'), results = $('results');
+  let rows = [], rowsFor = null, sel = 0;
+
+  // ----- from Rust -----
+  window.init = (data) => {
+    document.body.classList.toggle('private', !!data.private);
+    const marks = data.bookmarks || [];
+    $('empty').hidden = marks.length > 0;
+    $('marks').replaceChildren(...marks.map((b) => {
+      const el = document.createElement('button'); el.className = 'mark';
+      el.title = `${b.title || b.url}\n${b.url}`;
+      const tile = document.createElement('span'); tile.className = 'tile';
+      const letter = () => {
+        const s = document.createElement('span'); s.className = 'letter';
+        let host = b.url; try { host = new URL(b.url).hostname.replace(/^www\./, ''); } catch {}
+        s.textContent = (b.title || host || '?').trim().charAt(0).toUpperCase();
+        return s;
+      };
+      if (b.favicon) {
+        const img = document.createElement('img'); img.src = b.favicon;
+        img.onerror = () => img.replaceWith(letter());
+        tile.append(img);
+      } else tile.append(letter());
+      const name = document.createElement('span'); name.className = 'name';
+      name.textContent = b.title || b.url;
+      el.append(tile, name);
+      el.onclick = (e) => send({ t: 'open', url: b.url, newTab: e.ctrlKey });
+      el.onauxclick = (e) => { if (e.button === 1) send({ t: 'open', url: b.url, newTab: true }); };
+      el.oncontextmenu = (e) => {
+        e.preventDefault();
+        if (confirm(`Remove bookmark "${b.title || b.url}"?`)) send({ t: 'bmRemove', url: b.url });
+      };
+      return el;
+    }));
+  };
+  // Rows are { kind: 'search'|'go'|'history'|'bookmark', title, url }, for the text `forQ`.
+  window.results = (forQ, list) => {
+    if (forQ !== q.value.trim()) return; // an answer to older text
+    rows = list; rowsFor = forQ; sel = 0;
+    paint();
+  };
+  // An empty tab: the page's own look.
+  window.reset = () => {
+    document.body.classList.remove('summoned');
+    $('shot').style.backgroundImage = '';
+    q.value = ''; update();
+    summoned = false;
+  };
+  // Ctrl+T over a page: `shot` is a data: URL of the page's picture, or null.
+  window.summon = (shot) => {
+    window.reset();
+    $('shot').style.backgroundImage = shot ? `url("${shot}")` : '';
+    // Without a picture, the color fields stay as the backdrop.
+    document.body.classList.toggle('summoned', !!shot);
+    summoned = true;
+  };
+  let summoned = false;
+  const dismiss = () => { if (summoned) { summoned = false; send({ t: 'dismiss' }); } };
+  window.focusSearch = () => { q.focus(); q.select(); };
+
+  // ----- searching -----
+  const paint = () => {
+    results.replaceChildren(...rows.map((r, i) => {
+      const row = document.createElement('div');
+      row.className = 'row' + (i === sel ? ' sel' : '');
+      const ic = document.createElement('span'); ic.className = 'ic';
+      ic.textContent = { search: '⌕', go: '→', history: '◷', bookmark: '★' }[r.kind] || '';
+      const t = document.createElement('span'); t.className = 't';
+      const u = document.createElement('span'); u.className = 'u';
+      if (r.kind === 'search') { t.textContent = r.title; u.textContent = '— Search'; u.classList.add('dim'); }
+      else { t.textContent = r.title || r.url; u.textContent = r.title ? r.url : ''; }
+      row.append(ic, t, u);
+      row.onmousemove = () => { if (sel !== i) { sel = i; paint(); } };
+      row.onmousedown = (e) => { e.preventDefault(); go(i, e.ctrlKey || e.button === 1); };
+      return row;
+    }));
+  };
+  const update = () => {
+    const text = q.value.trim();
+    document.body.classList.toggle('typing', text !== '');
+    if (!text) { rows = []; rowsFor = null; results.replaceChildren(); return; }
+    send({ t: 'query', q: text });
+  };
+  const go = (i, newTab) => {
+    const text = q.value.trim();
+    if (!text) return;
+    // Until results for this exact text arrive, Enter goes where the typed text leads.
+    const row = rowsFor === text ? rows[i] : null;
+    send(row ? { t: 'go', url: row.url, newTab } : { t: 'go', q: text, newTab });
+  };
+  q.addEventListener('input', update);
+  q.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); go(sel, false); }
+    else if (e.key === 'Escape') {
+      // Esc clears the text first, then closes the overlay.
+      e.preventDefault();
+      if (q.value) { q.value = ''; update(); } else dismiss();
+    }
+    else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && rows.length) {
+      e.preventDefault();
+      sel = Math.max(0, Math.min(rows.length - 1, sel + (e.key === 'ArrowDown' ? 1 : -1)));
+      paint();
+    }
+  });
+  // A click on the backdrop closes the overlay, or keeps the cursor in the search box on an empty tab.
+  document.addEventListener('mousedown', (e) => {
+    if (e.target.closest('#search, #results, .mark')) return;
+    e.preventDefault();
+    if (summoned) dismiss(); else q.focus();
+  });
+
+  // Browser shortcuts, as in the toolbar.
+  document.addEventListener('keydown', (e) => {
+    const browserKey = ['t', 'w', 'l', 'f', 'd', 'h', 'j', 'T', 'O', 'N', 'Tab'].includes(e.key) || /^[1-9]$/.test(e.key);
+    if (e.ctrlKey && !e.altKey && browserKey || e.key === 'F5') {
+      e.preventDefault();
+      send({ t: 'key', k: e.key, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey });
+    }
+  });
+  send({ t: 'ready' });
+</script>
+</body>
+</html>

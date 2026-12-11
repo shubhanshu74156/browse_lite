@@ -59,6 +59,8 @@ pub enum UserEvent {
     Popup(String),
     /// JSON from the library panel (bookmarks, history, downloads, settings).
     Panel(String),
+    /// JSON from the new-tab page (search box and bookmarks).
+    Home(String),
     /// A page's URL started loading (navigation or reload).
     PageStarted(TabId, String),
     PageFinished(TabId),
@@ -80,6 +82,10 @@ pub enum UserEvent {
     PopupCrashed,
     /// The library panel page crashed.
     PanelCrashed,
+    /// The new-tab page crashed.
+    HomeCrashed,
+    /// A JPEG picture of a tab's page (None if it failed), for the new-tab overlay.
+    Captured(TabId, Option<Vec<u8>>),
     /// Find-in-page results: active match index and match count.
     FindStatus(TabId, i32, i32),
     /// The page asked for a new window (`target=_blank`, `window.open`).
@@ -124,6 +130,18 @@ struct App {
     /// Library panel; also a separate view, sliding over the page's right side.
     panel: WebView,
     panel_ready: bool,
+    /// The new-tab page: a search box and the bookmarks, shown over an empty tab.
+    home: WebView,
+    home_ready: bool,
+    /// The empty tab the new-tab page is shown for, if any.
+    home_shown: Option<TabId>,
+    /// Put the cursor in the new-tab page's search box once it is shown and ready.
+    focus_home: bool,
+    /// Ctrl+T over a page: the new-tab search is shown over this tab, its page blurred
+    /// behind it, and no tab is opened until something is picked.
+    summon: Option<TabId>,
+    /// The tab whose picture is being taken, before the overlay opens over it.
+    summon_pending: Option<TabId>,
     /// Section shown in the panel, when it is open.
     panel_open: Option<String>,
     panel_section: String,
@@ -229,6 +247,7 @@ fn run() -> Result<(), String> {
         p.listen(proxy.clone());
     }
     system::memory::watch(proxy.clone());
+    use tao::platform::windows::WindowBuilderExtWindows;
     let window = WindowBuilder::new()
         .with_title(if args.private {
             "Browse Lite (Private)"
@@ -240,6 +259,11 @@ fn run() -> Result<(), String> {
             use tao::platform::windows::IconExtWindows;
             tao::window::Icon::from_resource(1, None).ok()
         })
+        // No title bar: the tab strip moves the window and has its own minimize, maximize
+        // and close buttons, shown when the mouse is over them. The shadow keeps the
+        // window's resizable edges.
+        .with_decorations(false)
+        .with_undecorated_shadow(true)
         .with_inner_size(LogicalSize::new(1200.0, 800.0))
         .with_min_inner_size(LogicalSize::new(480.0, 300.0))
         .build(&event_loop)
@@ -288,7 +312,14 @@ fn run() -> Result<(), String> {
     )?;
     views::on_crash(&chrome, proxy.clone(), || UserEvent::ToolbarCrashed);
     views::on_crash(&popup, proxy.clone(), || UserEvent::PopupCrashed);
+    let home = ipc_view(
+        &mut context,
+        include_str!("newtab.html"),
+        false,
+        UserEvent::Home,
+    )?;
     views::on_crash(&panel, proxy.clone(), || UserEvent::PanelCrashed);
+    views::on_crash(&home, proxy.clone(), || UserEvent::HomeCrashed);
 
     // A private window keeps no history, session or download list on disk.
     let saved = |name: &str| if args.private { None } else { in_data(name) };
@@ -299,6 +330,12 @@ fn run() -> Result<(), String> {
         popup,
         panel,
         panel_ready: false,
+        home,
+        home_ready: false,
+        home_shown: None,
+        focus_home: false,
+        summon: None,
+        summon_pending: None,
         panel_open: None,
         panel_section: "bookmarks".into(),
         history_query: String::new(),
@@ -375,6 +412,7 @@ fn run() -> Result<(), String> {
                     }
                     if !minimized {
                         app.layout();
+                        app.render(); // the maximize button's icon follows the window
                     }
                 }
                 WindowEvent::Moved(_) => app.hide_suggestions(),
@@ -570,7 +608,7 @@ impl App {
         }
         let blank = self.core.tab(id).is_some_and(|t| t.url == NEW_TAB);
         if blank {
-            self.focus_url = true;
+            self.focus_home = true;
         } else if let Some(v) = self.views.get(&id) {
             let _ = v.focus();
         }
@@ -803,6 +841,10 @@ impl App {
                 let msg: Value = serde_json::from_str(&json).unwrap_or_default();
                 return self.panel_message(&msg);
             }
+            UserEvent::Home(json) => {
+                let msg: Value = serde_json::from_str(&json).unwrap_or_default();
+                return self.home_message(&msg);
+            }
             UserEvent::PageStarted(id, url) => {
                 // A new document: its media, form and blocked-ads state start over.
                 self.blocker.reset_count(id);
@@ -890,6 +932,21 @@ impl App {
             UserEvent::PanelCrashed => {
                 self.panel_ready = false;
                 let _ = self.panel.load_html(include_str!("panel.html"));
+            }
+            UserEvent::HomeCrashed => {
+                self.home_ready = false;
+                let _ = self.home.load_html(include_str!("newtab.html"));
+                // The reloaded page has lost the overlay's picture: close the overlay.
+                self.summon = None;
+                self.render();
+            }
+            UserEvent::Captured(id, jpeg) => {
+                if self.summon_pending == Some(id) {
+                    self.summon_pending = None;
+                    if self.core.active_tab() == Some(id) {
+                        self.show_summon(id, jpeg.as_deref());
+                    }
+                }
             }
             UserEvent::FindStatus(id, active, count) => {
                 if Some(id) == self.core.active_tab() {
@@ -1093,7 +1150,21 @@ impl App {
                 }
             }
             Some("suggestHide") => self.hide_suggestions(),
-            Some("new") => self.new_tab(),
+            Some("new") => self.summon_new_tab(),
+            // The window frame, drawn by the tab strip.
+            Some("winMin") => self.window.set_minimized(true),
+            Some("winMax") => self.window.set_maximized(!self.window.is_maximized()),
+            Some("winClose") => return true,
+            Some("winDrag") => {
+                let _ = self.window.drag_window();
+            }
+            Some("winResizeTop") => {
+                if !self.window.is_maximized() {
+                    let _ = self
+                        .window
+                        .drag_resize_window(tao::window::ResizeDirection::North);
+                }
+            }
             Some("activate") => {
                 if let Some(id) = tab() {
                     self.dispatch(Event::ActivateTab { id });
@@ -1206,7 +1277,7 @@ impl App {
         let shift = msg["shift"].as_bool().unwrap_or(false);
         let alt = msg["alt"].as_bool().unwrap_or(false);
         match msg["k"].as_str().unwrap_or("") {
-            "t" if ctrl => self.new_tab(),
+            "t" if ctrl => self.summon_new_tab(),
             "T" if ctrl && shift => self.reopen_closed_tab(),
             "N" if ctrl && shift => self.private_window(),
             "w" if ctrl => {
@@ -1297,8 +1368,7 @@ impl App {
             space: None,
             background: false,
         });
-        self.focus_url = true;
-        let _ = self.chrome.focus();
+        self.focus_home = true;
         self.render();
     }
 
@@ -1428,8 +1498,7 @@ impl App {
                     space: Some(space),
                     background: false,
                 });
-                self.focus_url = true;
-                let _ = self.chrome.focus();
+                self.focus_home = true;
                 self.render();
             }
         }
@@ -1730,19 +1799,23 @@ impl App {
         });
     }
 
-    /// Gives keyboard focus to the active page, or to the address bar for a new empty tab.
+    /// Gives keyboard focus to the active page, or to the search box for a new empty tab.
     fn focus_content(&mut self) {
         let active = self.core.active_tab();
         let blank = active
             .and_then(|id| self.core.tab(id))
             .is_some_and(|t| t.url == NEW_TAB);
+        if blank || (active.is_some() && self.summon == active) {
+            self.focus_home = true;
+            self.render();
+            return;
+        }
         match active.and_then(|id| self.views.get(&id)) {
-            Some(v) if !blank => {
+            Some(v) => {
                 let _ = v.focus();
             }
-            _ => {
+            None => {
                 let _ = self.chrome.focus();
-                self.focus_url = blank;
                 self.render();
             }
         }
@@ -1768,6 +1841,7 @@ impl App {
 
     fn refresh_after_bookmarks(&mut self) {
         self.layout(); // the bookmarks bar may have appeared or gone
+        self.load_home();
         self.render();
         if self.panel_open.as_deref() == Some("bookmarks") {
             self.load_panel();
@@ -2054,6 +2128,178 @@ impl App {
         }
     }
 
+    // ----- new-tab page -----
+
+    /// Shows the new-tab page over the active tab while that tab is empty, and hides it
+    /// once the tab goes somewhere.
+    fn sync_home(&mut self) {
+        let active = self.core.active_tab();
+        // The Ctrl+T overlay belongs to the tab it was opened over.
+        if self.summon.is_some() && (self.summon != active || self.fullscreen.is_some()) {
+            self.summon = None;
+        }
+        let blank = active.filter(|id| {
+            self.fullscreen.is_none() && self.core.tab(*id).is_some_and(|t| t.url == NEW_TAB)
+        });
+        let want = blank.or(self.summon);
+        if want != self.home_shown {
+            if want.is_some() {
+                // Each empty tab starts with an empty search box (the overlay was already
+                // set up by `show_summon`). The tab's own blank view may have just been
+                // created above this one, so come back on top, under the panel and the
+                // address-bar suggestions.
+                if blank.is_some() {
+                    let _ = self.home.evaluate_script("window.reset && reset()");
+                }
+                views::bring_to_front(&self.home);
+                if self.panel_open.is_some() {
+                    views::bring_to_front(&self.panel);
+                }
+                if self.popup_open {
+                    views::bring_to_front(&self.popup);
+                }
+                if self.home_shown.is_none() {
+                    let _ = self.home.set_visible(true);
+                }
+            } else {
+                let _ = self.home.set_visible(false);
+            }
+            self.home_shown = want;
+        }
+        if want.is_none() {
+            self.focus_home = false;
+        } else if self.focus_home && self.home_ready {
+            self.focus_home = false;
+            let _ = self.home.focus();
+            let _ = self
+                .home
+                .evaluate_script("window.focusSearch && focusSearch()");
+        }
+    }
+
+    /// Sends the bookmarks to the new-tab page.
+    fn load_home(&self) {
+        if !self.home_ready {
+            return;
+        }
+        let data = json!({ "bookmarks": self.bookmarks.to_json(), "private": self.private });
+        let _ = self.home.evaluate_script(&format!("init({data})"));
+    }
+
+    /// Ctrl+T or the + button: opens the new-tab search over the current page, which is
+    /// pictured blurred behind it. On an empty tab, or when the page can't be pictured,
+    /// it just puts the cursor in the search box / opens an empty tab.
+    fn summon_new_tab(&mut self) {
+        let Some(id) = self.core.active_tab() else {
+            return self.new_tab();
+        };
+        let blank = self.core.tab(id).is_some_and(|t| t.url == NEW_TAB);
+        if blank || self.summon == Some(id) {
+            self.focus_home = true;
+            self.render();
+            return;
+        }
+        if self.fullscreen.is_some() || !self.home_ready {
+            return self.new_tab();
+        }
+        self.hide_suggestions();
+        let started = self
+            .views
+            .get(&id)
+            .is_some_and(|v| views::capture(v, id, self.proxy.clone()));
+        if started {
+            self.summon_pending = Some(id);
+        } else {
+            self.show_summon(id, None);
+        }
+    }
+
+    /// Opens the overlay over tab `id`, with the page's picture as its backdrop.
+    fn show_summon(&mut self, id: TabId, jpeg: Option<&[u8]>) {
+        let shot = jpeg.map_or(Value::Null, |b| {
+            Value::from(format!("data:image/jpeg;base64,{}", base64(b)))
+        });
+        let _ = self.home.evaluate_script(&format!("summon({shot})"));
+        self.summon = Some(id);
+        self.focus_home = true;
+        self.render();
+    }
+
+    /// Closes the overlay and goes back to the page under it.
+    fn dismiss_summon(&mut self) {
+        if let Some(id) = self.summon.take() {
+            self.render();
+            if let Some(v) = self.views.get(&id) {
+                let _ = v.focus();
+            }
+        }
+    }
+
+    /// Goes to `url` from the new-tab page: in the empty tab itself, or, from the overlay,
+    /// in a new tab. `background` opens it in a background tab instead.
+    fn home_go(&mut self, url: String, background: bool) {
+        self.hide_suggestions();
+        if background || self.summon.is_some() {
+            if !background {
+                self.summon = None;
+            }
+            self.dispatch(Event::OpenTab {
+                url,
+                space: None,
+                background,
+            });
+        } else {
+            self.close_panel();
+            self.navigate(&url);
+        }
+    }
+
+    fn home_message(&mut self, msg: &Value) -> bool {
+        let new_tab = msg["newTab"].as_bool().unwrap_or(false);
+        match msg["t"].as_str() {
+            Some("ready") => {
+                self.home_ready = true;
+                self.load_home();
+                if self.home_shown.is_some() {
+                    self.focus_home = true;
+                }
+                self.sync_home();
+            }
+            Some("query") => {
+                let q = msg["q"].as_str().unwrap_or("").trim();
+                let rows = rows_json(&self.suggestion_rows(q));
+                let _ = self
+                    .home
+                    .evaluate_script(&format!("results({}, {rows})", Value::from(q)));
+            }
+            Some("go") => {
+                let url = match (msg["url"].as_str(), msg["q"].as_str()) {
+                    (Some(url), _) => url.to_string(),
+                    (None, Some(q)) if !q.trim().is_empty() => {
+                        to_url(q, self.settings.search_prefix())
+                    }
+                    _ => return false,
+                };
+                self.home_go(url, new_tab);
+            }
+            Some("open") => {
+                if let Some(url) = msg["url"].as_str() {
+                    self.home_go(url.to_string(), new_tab);
+                }
+            }
+            Some("dismiss") => self.dismiss_summon(),
+            Some("bmRemove") => {
+                if let Some(url) = msg["url"].as_str() {
+                    self.bookmarks.remove(url);
+                    self.refresh_after_bookmarks();
+                }
+            }
+            Some("key") => return self.shortcut(msg),
+            _ => {}
+        }
+        false
+    }
+
     // ----- fullscreen -----
 
     /// Gives the whole screen to the tab's page (`Some`), or brings the window back (`None`).
@@ -2080,6 +2326,24 @@ impl App {
             self.hide_suggestions();
             return;
         }
+        self.rows = self.suggestion_rows(q);
+        self.selected = 0;
+        let height = self.rows.len() as f64 * SUGGEST_ROW_HEIGHT + 10.0;
+        let _ = self.popup.set_bounds(Rect {
+            position: LogicalPosition::new(x, y + 4.0).into(),
+            size: LogicalSize::new(width.max(300.0), height).into(),
+        });
+        self.paint_suggestions();
+        if !self.popup_open {
+            self.popup_open = true;
+            views::bring_to_front(&self.popup);
+            let _ = self.popup.set_visible(true);
+        }
+    }
+
+    /// What typed text `q` could mean: a search or an address first, then matching
+    /// bookmarks and history.
+    fn suggestion_rows(&self, q: &str) -> Vec<Row> {
         let prefix = self.settings.search_prefix();
         let first = to_url(q, prefix);
         let mut rows = vec![Row {
@@ -2114,30 +2378,14 @@ impl App {
                 });
             }
         }
-        self.rows = rows;
-        self.selected = 0;
-        let height = self.rows.len() as f64 * SUGGEST_ROW_HEIGHT + 10.0;
-        let _ = self.popup.set_bounds(Rect {
-            position: LogicalPosition::new(x, y + 4.0).into(),
-            size: LogicalSize::new(width.max(300.0), height).into(),
-        });
-        self.paint_suggestions();
-        if !self.popup_open {
-            self.popup_open = true;
-            views::bring_to_front(&self.popup);
-            let _ = self.popup.set_visible(true);
-        }
+        rows
     }
 
     fn paint_suggestions(&self) {
-        let rows: Vec<Value> = self
-            .rows
-            .iter()
-            .map(|r| json!({ "kind": r.kind, "title": r.title, "url": r.url }))
-            .collect();
-        let _ =
-            self.popup
-                .evaluate_script(&format!("show({}, {})", Value::Array(rows), self.selected));
+        let rows = rows_json(&self.rows);
+        let _ = self
+            .popup
+            .evaluate_script(&format!("show({rows}, {})", self.selected));
     }
 
     fn hide_suggestions(&mut self) {
@@ -2192,9 +2440,11 @@ impl App {
         for v in self.views.values() {
             let _ = v.set_bounds(bounds);
         }
+        let _ = self.home.set_bounds(bounds);
         if self.panel_open.is_some() {
             self.place_panel();
         }
+        self.sync_home();
     }
 
     /// What the toolbar's shield shows for the page at `url`.
@@ -2214,6 +2464,7 @@ impl App {
     fn render(&mut self) {
         let session = self.current_session();
         self.session.save(&session);
+        self.sync_home();
         if !self.chrome_ready {
             return;
         }
@@ -2290,6 +2541,7 @@ impl App {
             "space": self.space_name(space),
             "spaces": self.core.spaces().len(),
             "private": self.private,
+            "maximized": self.window.is_maximized(),
             "pressure": match self.pressure.0 {
                 Pressure::Normal => Value::Null,
                 Pressure::Moderate => "moderate".into(),
@@ -2313,6 +2565,31 @@ impl App {
                 .set_title(&format!("{title} - Browse Lite{suffix}"));
         }
     }
+}
+
+/// Standard base64 with padding, for data: URLs.
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn rows_json(rows: &[Row]) -> Value {
+    rows.iter()
+        .map(|r| json!({ "kind": r.kind, "title": r.title, "url": r.url }))
+        .collect()
 }
 
 /// Find for WebView2 runtimes without the find API: the page's own `window.find`.
@@ -2451,9 +2728,19 @@ fn report_fatal(msg: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, arg_to_url, memory_policy, parse_args_from, to_url};
+    use super::{Command, arg_to_url, base64, memory_policy, parse_args_from, to_url};
 
     const DDG: &str = "https://duckduckgo.com/?q=";
+
+    #[test]
+    fn base64_encoding() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64(&[0xff, 0xfe]), "//4=");
+    }
 
     #[test]
     fn address_bar_input() {
