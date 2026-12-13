@@ -1,10 +1,47 @@
-//! Embeds the app icon and version information into browse-lite.exe (Windows only).
+//! Windows: embeds the app icon and version information into browse-lite.exe.
+//! Linux: builds the WebKitGTK web process extension (linux/web-extension.c), which the
+//! program embeds and loads into its page processes (see `views/linux.rs`).
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.rc");
     println!("cargo:rerun-if-changed=assets/browse-lite.ico");
     #[cfg(windows)]
     embed_windows_resources();
+    // Build scripts run on the host: check the target too.
+    #[cfg(target_os = "linux")]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        build_web_extension();
+    }
+}
+
+/// Compiles linux/web-extension.c into $OUT_DIR/libbrowse-lite-extension.so.
+#[cfg(target_os = "linux")]
+fn build_web_extension() {
+    println!("cargo:rerun-if-changed=linux/web-extension.c");
+    let webkit = pkg_config::Config::new()
+        .cargo_metadata(false)
+        .probe("webkit2gtk-web-extension-4.1")
+        .expect("WebKitGTK development files (on Debian and Ubuntu: sudo apt install libwebkit2gtk-4.1-dev)");
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap())
+        .join("libbrowse-lite-extension.so");
+    let mut cmd = cc::Build::new()
+        .cargo_metadata(false)
+        .get_compiler()
+        .to_command();
+    cmd.args(["-shared", "-fPIC", "-O2", "-Wall", "-Werror", "-o"])
+        .arg(&out)
+        .arg("linux/web-extension.c");
+    for dir in &webkit.include_paths {
+        cmd.arg("-I").arg(dir);
+    }
+    for dir in &webkit.link_paths {
+        cmd.arg("-L").arg(dir);
+    }
+    for lib in &webkit.libs {
+        cmd.arg(format!("-l{lib}"));
+    }
+    let status = cmd.status().expect("could not run the C compiler");
+    assert!(status.success(), "could not build linux/web-extension.c");
 }
 
 #[cfg(windows)]

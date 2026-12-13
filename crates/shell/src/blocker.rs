@@ -4,6 +4,10 @@
 //! leftover ad boxes are hidden with the lists' cosmetic (CSS) rules. The compiled engine
 //! is cached on disk so startup is instant; lists are re-downloaded in the background
 //! when the cache is older than [`REFRESH_AFTER`].
+//!
+//! WebKitGTK (Linux) checks requests in its own network process, so there the lists'
+//! network rules are also converted to WebKit content-blocker rules
+//! ([`CONTENT_RULES`]), which WebKit compiles and applies itself.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -24,6 +28,9 @@ const LISTS: &[&str] = &[
     "https://easylist.to/easylist/easyprivacy.txt",
 ];
 const REFRESH_AFTER: Duration = Duration::from_secs(4 * 24 * 60 * 60);
+/// The lists' network rules in WebKit's content-blocker format (Linux), in the cache folder.
+#[cfg(target_os = "linux")]
+const CONTENT_RULES: &str = "content-rules.json";
 
 pub struct Blocker {
     engine: RefCell<Option<Engine>>,
@@ -72,19 +79,65 @@ impl Blocker {
             .and_then(|p| fs::metadata(p).ok()?.modified().ok())
             .and_then(|t| SystemTime::now().duration_since(t).ok())
             .is_some_and(|age| age < REFRESH_AFTER);
+        #[cfg(target_os = "linux")]
+        let fresh = fresh && self.content_rules_file().is_some_and(|f| f.is_file());
         if fresh && self.engine.borrow().is_some() {
             return;
         }
-        std::thread::spawn(move || match download_and_compile() {
-            Ok(bytes) => {
-                if let Some(p) = cache {
-                    let _ = fs::create_dir_all(p.parent().expect("file in a dir"));
-                    let _ = fs::write(p, &bytes);
+        #[cfg(target_os = "linux")]
+        let rules_file = self.content_rules_file();
+        std::thread::spawn(move || {
+            let lists = match download_lists() {
+                Ok(lists) => lists,
+                Err(e) => {
+                    eprintln!("adblock: could not update filter lists: {e}");
+                    return;
                 }
-                let _ = proxy.send_event(UserEvent::FiltersReady(bytes));
+            };
+            #[cfg(target_os = "linux")]
+            if let Some(file) = rules_file {
+                match content_rules(&lists) {
+                    Ok(json) => {
+                        if let Err(e) = write_atomically(&file, json.as_bytes()) {
+                            eprintln!("adblock: could not save {}: {e}", file.display());
+                        }
+                    }
+                    Err(e) => eprintln!("adblock: could not convert the lists for WebKit: {e}"),
+                }
             }
-            Err(e) => eprintln!("adblock: could not update filter lists: {e}"),
+            let bytes = compile(lists);
+            if let Some(p) = cache {
+                let _ = fs::create_dir_all(p.parent().expect("file in a dir"));
+                let _ = fs::write(p, &bytes);
+            }
+            let _ = proxy.send_event(UserEvent::FiltersReady(bytes));
         });
+    }
+
+    /// The cache folder (where WebKit keeps its compiled rules too).
+    #[cfg(target_os = "linux")]
+    pub fn dir(&self) -> Option<&std::path::Path> {
+        self.dir.as_deref()
+    }
+
+    /// The lists' network rules for WebKit, once downloaded (see [`CONTENT_RULES`]).
+    #[cfg(target_os = "linux")]
+    pub fn content_rules_file(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| d.join(CONTENT_RULES))
+    }
+
+    /// The sites the ad blocker is off for, sorted.
+    #[cfg(target_os = "linux")]
+    pub fn allowlist(&self) -> Vec<String> {
+        let mut hosts: Vec<String> = self.allowlist.borrow().iter().cloned().collect();
+        hosts.sort();
+        hosts
+    }
+
+    /// Whether pages at `page_url` get ads blocked: blocking is on and the site is not
+    /// on the allowlist.
+    pub fn blocks(&self, page_url: &str) -> bool {
+        self.enabled.get() && !self.is_allowed(page_url)
     }
 
     /// Installs a freshly compiled engine (from [`refresh_in_background`](Self::refresh_in_background)).
@@ -106,10 +159,12 @@ impl Blocker {
         self.engine.borrow().is_some()
     }
 
+    // Network-level blocking runs on Windows only (see views::install_blocker).
+    #[cfg_attr(not(windows), allow(dead_code))]
     /// Whether a page's subresource request should be blocked.
     /// `kind` is an adblock request type such as "script", "image" or "subdocument".
     pub fn should_block(&self, url: &str, page_url: &str, kind: &str) -> bool {
-        if !self.enabled.get() || !url.starts_with("http") || self.is_allowed(page_url) {
+        if !url.starts_with("http") || !self.blocks(page_url) {
             return false;
         }
         let engine = self.engine.borrow();
@@ -154,6 +209,8 @@ impl Blocker {
             .join("\n")
     }
 
+    // Network-level blocking runs on Windows only (see views::install_blocker).
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn count_blocked(&self, tab: TabId) {
         *self.blocked.borrow_mut().entry(tab).or_default() += 1;
     }
@@ -216,20 +273,61 @@ fn deserialize(bytes: &[u8]) -> Option<Engine> {
     Some(engine)
 }
 
-fn download_and_compile() -> Result<Vec<u8>, String> {
+fn download_lists() -> Result<Vec<String>, String> {
+    LISTS
+        .iter()
+        .map(|url| {
+            ureq::get(*url)
+                .call()
+                .map_err(|e| format!("{url}: {e}"))?
+                .body_mut()
+                .with_config()
+                .limit(32 * 1024 * 1024)
+                .read_to_string()
+                .map_err(|e| format!("{url}: {e}"))
+        })
+        .collect()
+}
+
+fn compile(lists: Vec<String>) -> Vec<u8> {
     let mut set = FilterSet::new(false);
-    for url in LISTS {
-        let text = ureq::get(*url)
-            .call()
-            .map_err(|e| format!("{url}: {e}"))?
-            .body_mut()
-            .with_config()
-            .limit(32 * 1024 * 1024)
-            .read_to_string()
-            .map_err(|e| format!("{url}: {e}"))?;
+    for text in lists {
         set.add_filter_list(text, ParseOptions::default());
     }
-    Ok(Engine::new_with_filter_set(set).serialize())
+    Engine::new_with_filter_set(set).serialize()
+}
+
+/// The lists' network rules as WebKit content-blocker JSON. Element hiding is left out:
+/// the page script asks the engine for it, as on Windows (see `hiding_css`).
+#[cfg(target_os = "linux")]
+fn content_rules(lists: &[String]) -> Result<String, String> {
+    use adblock::content_blocking::CbType;
+    // The converter needs the rules' original text, which only a debug set keeps.
+    let mut set = FilterSet::new(true);
+    for text in lists {
+        set.add_filter_list(text.clone(), ParseOptions::default());
+    }
+    let (rules, _) = set
+        .into_content_blocking()
+        .map_err(|()| "the filter set kept no rule text")?;
+    let rules: Vec<_> = rules
+        .into_iter()
+        .filter(|r| matches!(r.action.typ, CbType::Block | CbType::IgnorePreviousRules))
+        .collect();
+    serde_json::to_string(&rules).map_err(|e| e.to_string())
+}
+
+/// Writes aside and renames, so a reader never sees half a file.
+#[cfg(target_os = "linux")]
+fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().expect("file in a dir");
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".tmp-{}", std::process::id()));
+    fs::write(&tmp, bytes)
+        .and_then(|()| fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
 }
 
 /// Lower-case hostname of an http(s) URL.
@@ -249,6 +347,30 @@ pub fn host_of(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lists_convert_to_webkit_rules_without_element_hiding() {
+        let list = "||ads.example^\n@@||ads.example/ok.js\n##.banner\n".to_string();
+        let json = content_rules(&[list]).unwrap();
+        let rules: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+        let types: Vec<&str> = rules
+            .iter()
+            .map(|r| r["action"]["type"].as_str().unwrap())
+            .collect();
+        assert!(types.contains(&"block"));
+        assert!(types.contains(&"ignore-previous-rules"));
+        assert!(!types.contains(&"css-display-none"));
+        // Exceptions come after the rules they undo.
+        let block = types.iter().position(|t| *t == "block").unwrap();
+        assert!(
+            types
+                .iter()
+                .rposition(|t| *t == "ignore-previous-rules")
+                .unwrap()
+                > block
+        );
+    }
 
     fn blocker_with(rules: &str) -> Blocker {
         let mut set = FilterSet::new(false);

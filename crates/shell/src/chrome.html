@@ -101,6 +101,13 @@
     background: var(--input); color: var(--text); font: inherit; outline: none; user-select: text; }
   #bar #namebar button { width: auto; padding: 0 12px; font-size: 13px; }
   #bar #namebar #name-ok { background: var(--accent); color: #1f2023; }
+  /* Linux: "save password?" after signing in (Windows' engine saves passwords itself). */
+  #savebar { display: none; position: absolute; inset: 0; z-index: 1; align-items: center; gap: 8px; padding: 0 8px;
+    background: var(--tab-active); }
+  #savebar.open { display: flex; }
+  #save-text { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #bar #savebar button { width: auto; padding: 0 12px; font-size: 13px; }
+  #bar #savebar #save-yes { background: var(--accent); color: #1f2023; }
 
   #progress { position: absolute; left: 0; bottom: 0; height: 2px; width: 100%; overflow: hidden; display: none; }
   #progress.on { display: block; }
@@ -163,6 +170,11 @@
     <button id="name-ok">Create</button>
     <button id="name-cancel">Cancel</button>
   </div>
+  <div id="savebar" title="Kept in your desktop keyring, and filled in only on this site.">
+    <span id="save-text"></span>
+    <button id="save-yes">Save</button>
+    <button id="save-no">Not now</button>
+  </div>
 </div>
 <div id="bookmarks"></div>
 <script>
@@ -181,6 +193,16 @@
   $('menu').onclick = () => send({ t: 'panel', s: 'toggle' });
   $('update').onclick = () => send({ t: 'restartUpdate' });
   $('mem').onclick = () => send({ t: 'panel', s: 'settings' });
+  // "Save password?": shown while the tab that signed in is active.
+  let saveId = null;
+  const answerSave = (save) => { if (saveId !== null) send({ t: 'savePassword', id: saveId, save }); };
+  $('save-yes').onclick = () => answerSave(true);
+  $('save-no').onclick = () => answerSave(false);
+  const showSave = (q) => {
+    saveId = q ? q.id : null;
+    if (q) $('save-text').textContent = q.text;
+    $('savebar').classList.toggle('open', !!q);
+  };
   // Called from Rust to name a new or renamed space.
   const namebar = $('namebar'), nameQ = $('name-q');
   let naming = null;
@@ -306,6 +328,7 @@
     if (dragId !== null) return setTimeout(() => window.render(s), 300); // don't rebuild mid-drag
     strip.replaceChildren();
     document.body.classList.toggle('private', s.private);
+    showSave(s.savePassword);
     document.body.classList.toggle('maximized', s.maximized);
     const max = $('win-max');
     max.title = s.maximized ? 'Restore' : 'Maximize';
@@ -367,7 +390,8 @@
     shield.className = s.shield;
     $('blocked').textContent = s.shield === 'on' && s.blocked ? s.blocked : '';
     shield.title = {
-      on: `Ad blocker: ${s.blocked} ads and trackers blocked on this page.\nClick to turn it off for this site.`,
+      // No count on Linux, where WebKit blocks requests without saying so.
+      on: `${s.blocked ? `Ad blocker: ${s.blocked} ads and trackers blocked on this page.` : 'Ad blocker is on for this site.'}\nClick to turn it off for this site.`,
       off: 'Ad blocker is off for this site. Click to turn it back on.',
       loading: 'Ad blocker: downloading filter lists…',
       none: '',

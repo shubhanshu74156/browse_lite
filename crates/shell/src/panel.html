@@ -140,11 +140,18 @@
     const clear = el('button', { className: 'btn', textContent: 'Clear list', onclick: () => send({ t: 'dlClear' }) });
     const rows = data.items.map((d, i) => {
       const act = (label, action) => el('button', { textContent: label, onclick: () => send({ t: 'dl', i, key: d.key, action }) });
+      // The list redraws several times a second while downloading, which can replace a
+      // button between press and release (losing the click): these act on press.
+      const live = (label, action) => {
+        const go = () => send({ t: 'dl', i, key: d.key, action });
+        // detail 0: from the keyboard (Enter or Space), which has no press.
+        return el('button', { textContent: label, onpointerdown: (e) => { if (e.button === 0) go(); }, onclick: (e) => { if (e.detail === 0) go(); } });
+      };
       const acts = el('div', { className: 'acts' });
       let status;
       if (d.state === 'progress' || d.state === 'paused') {
         status = `${size(d.received)} of ${size(d.total)}${d.state === 'paused' ? ' — Paused' : ''}`;
-        acts.append(d.state === 'paused' ? act('Resume', 'resume') : act('Pause', 'pause'), act('Cancel', 'cancel'));
+        acts.append(d.state === 'paused' ? live('Resume', 'resume') : live('Pause', 'pause'), live('Cancel', 'cancel'));
       } else if (d.state === 'done') {
         status = size(d.total > 0 ? d.total : d.received);
         acts.append(act('Open', 'open'), act('Show in folder', 'folder'), act('Remove', 'remove'));

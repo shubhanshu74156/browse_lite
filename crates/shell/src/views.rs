@@ -1,4 +1,5 @@
-//! Creating page views and the WebView2-specific parts of carrying out engine commands.
+//! Creating page views and the engine-specific parts of carrying out engine commands:
+//! WebView2 on Windows (below), WebKitGTK on Linux (`views/linux.rs`).
 
 use std::rc::Rc;
 
@@ -9,6 +10,51 @@ use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBu
 
 use crate::UserEvent;
 use crate::blocker::Blocker;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::passwords::{answer as save_password_answer, forget_all as forget_saved_passwords};
+
+/// WebView2 saves passwords itself, without asking through the toolbar.
+#[cfg(windows)]
+pub fn save_password_answer(_: u64, _: bool) {}
+#[cfg(target_os = "linux")]
+pub use linux::{
+    bring_to_front, build_child, can_go, capture, clear_browsing_data, downloads, find_start,
+    find_step, find_stop, go_back, go_forward, on_crash, open_file, process_id, resume,
+    set_low_memory, stop, suspend,
+};
+#[cfg(target_os = "linux")]
+use linux::{install_blocker, install_hooks, install_tier2_hooks};
+
+#[cfg(target_os = "linux")]
+pub use linux::{
+    adblock_rules_changed, adblock_settings_changed, adblock_site_toggled, adblock_start,
+};
+
+/// WebView2 asks about each request (see `install_blocker`): nothing to set up or update.
+#[cfg(windows)]
+pub fn adblock_start(_: &Rc<Blocker>) {}
+#[cfg(windows)]
+pub fn adblock_rules_changed() {}
+#[cfg(windows)]
+pub fn adblock_settings_changed() {}
+
+/// The ad blocker was turned on or off for a site: reload the page (`view`) under the
+/// new setting.
+#[cfg(windows)]
+pub fn adblock_site_toggled(view: Option<&WebView>) {
+    if let Some(v) = view {
+        let _ = v.reload();
+    }
+}
+
+/// Adds a view to the window, as a child window of it.
+#[cfg(windows)]
+pub fn build_child(builder: WebViewBuilder, window: &Window) -> wry::Result<WebView> {
+    builder.build_as_child(window)
+}
 
 /// Injected into every page: reports media playback and half-filled forms (which the
 /// core uses to keep such tabs loaded), ad-hiding data and the scroll position.
@@ -104,7 +150,7 @@ pub fn create(
     private: bool,
 ) -> wry::Result<WebView> {
     let (p1, p2, p3, p4) = (proxy.clone(), proxy.clone(), proxy.clone(), proxy.clone());
-    WebViewBuilder::new_with_web_context(context)
+    let builder = WebViewBuilder::new_with_web_context(context)
         .with_url(url)
         .with_incognito(private)
         .with_bounds(bounds)
@@ -126,13 +172,19 @@ pub fn create(
         .with_new_window_req_handler(move |url, _features| {
             let _ = p4.send_event(UserEvent::OpenInNewTab(url));
             NewWindowResponse::Deny
-        })
-        .build_as_child(window)
-        .inspect(|view| {
-            install_blocker(view, id, blocker, proxy.clone());
-            install_hooks(view, id, proxy.clone());
-            install_tier2_hooks(view, id, proxy.clone());
-        })
+        });
+    #[cfg(target_os = "linux")]
+    let builder = builder.with_initialization_script(linux::FAVICON_SCRIPT);
+    build_child(builder, window).inspect(|view| {
+        install_blocker(view, id, blocker, proxy.clone());
+        install_hooks(view, id, proxy.clone());
+        install_tier2_hooks(view, id, proxy.clone());
+        #[cfg(target_os = "linux")]
+        if !private {
+            use wry::WebViewExtUnix;
+            linux::passwords::track(&view.webview(), id, proxy.clone());
+        }
+    })
 }
 
 /// Favicons, browser keyboard shortcuts and downloads.
@@ -225,9 +277,6 @@ fn install_tier2_hooks(view: &WebView, id: TabId, proxy: EventLoopProxy<UserEven
         }
     }
 }
-
-#[cfg(not(windows))]
-fn install_tier2_hooks(_: &WebView, _: TabId, _: EventLoopProxy<UserEvent>) {}
 
 /// Running downloads: WebView2's download objects, kept here so the UI can pause or cancel them.
 #[cfg(windows)]
@@ -368,11 +417,6 @@ pub mod downloads {
     }
 }
 
-#[cfg(not(windows))]
-pub mod downloads {
-    pub fn act(_: u64, _: &str) {}
-}
-
 /// Deletes cookies, cache, saved passwords and site data of the browser's profile.
 #[cfg(windows)]
 pub fn clear_browsing_data(view: &WebView) {
@@ -395,26 +439,16 @@ pub fn clear_browsing_data(view: &WebView) {
     }
 }
 
-#[cfg(not(windows))]
-pub fn clear_browsing_data(_: &WebView) {}
-
 /// Opens a downloaded file with its default app, or shows it in Explorer (`reveal`).
+#[cfg(windows)]
 pub fn open_file(path: &str, reveal: bool) {
+    use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new("explorer");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // Explorer wants `/select,"path"` exactly; the default quoting would wrap the switch too.
-        if reveal {
-            cmd.raw_arg(format!("/select,\"{path}\""));
-        } else {
-            cmd.raw_arg(format!("\"{path}\""));
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = reveal;
-        cmd.arg(path);
+    // Explorer wants `/select,"path"` exactly; the default quoting would wrap the switch too.
+    if reveal {
+        cmd.raw_arg(format!("/select,\"{path}\""));
+    } else {
+        cmd.raw_arg(format!("\"{path}\""));
     }
     let _ = cmd.spawn();
 }
@@ -515,9 +549,6 @@ fn install_hooks(view: &WebView, id: TabId, proxy: EventLoopProxy<UserEvent>) {
     }
 }
 
-#[cfg(not(windows))]
-fn install_hooks(_: &WebView, _: TabId, _: EventLoopProxy<UserEvent>) {}
-
 /// For the browser's own pages (toolbar, suggestions): sends `event` when the page's
 /// process crashes, so it can be reloaded.
 #[cfg(windows)]
@@ -547,9 +578,6 @@ pub fn on_crash(view: &WebView, proxy: EventLoopProxy<UserEvent>, event: fn() ->
         );
     }
 }
-
-#[cfg(not(windows))]
-pub fn on_crash(_: &WebView, _: EventLoopProxy<UserEvent>, _: fn() -> UserEvent) {}
 
 /// Searches the page and highlights every match. Results arrive as `UserEvent::FindStatus`.
 /// Returns false when this WebView2 runtime has no find API (the caller falls back to JS).
@@ -698,14 +726,13 @@ pub fn capture(view: &WebView, id: TabId, proxy: EventLoopProxy<UserEvent>) -> b
             Ok(())
         }));
         view.webview()
-            .CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG, &stream, &done)
+            .CapturePreview(
+                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
+                &stream,
+                &done,
+            )
             .is_ok()
     }
-}
-
-#[cfg(not(windows))]
-pub fn capture(_: &WebView, _: TabId, _: EventLoopProxy<UserEvent>) -> bool {
-    false
 }
 
 /// Puts the view above its sibling views (for the address-bar suggestions popup).
@@ -732,35 +759,6 @@ pub fn bring_to_front(view: &WebView) {
         }
     }
 }
-
-#[cfg(not(windows))]
-pub fn find_start(_: &WebView, _: &str) -> bool {
-    false
-}
-#[cfg(not(windows))]
-pub fn find_step(_: &WebView, _: bool) -> bool {
-    false
-}
-#[cfg(not(windows))]
-pub fn find_stop(_: &WebView) {}
-#[cfg(not(windows))]
-pub fn can_go(_: &WebView) -> (bool, bool) {
-    (true, true)
-}
-#[cfg(not(windows))]
-pub fn go_back(v: &WebView) {
-    let _ = v.evaluate_script("history.back()");
-}
-#[cfg(not(windows))]
-pub fn go_forward(v: &WebView) {
-    let _ = v.evaluate_script("history.forward()");
-}
-#[cfg(not(windows))]
-pub fn stop(v: &WebView) {
-    let _ = v.evaluate_script("window.stop()");
-}
-#[cfg(not(windows))]
-pub fn bring_to_front(_: &WebView) {}
 
 /// Checks every request the page makes (frames included) against the ad block lists and
 /// answers blocked ones with an empty 403, so they never reach the network.
@@ -843,9 +841,6 @@ fn install_blocker(
     }
 }
 
-#[cfg(not(windows))]
-fn install_blocker(_: &WebView, _: TabId, _: Rc<Blocker>, _: EventLoopProxy<UserEvent>) {}
-
 /// Freezes a hidden view: no scripts, timers or rendering, and WebView2 trims its memory.
 #[cfg(windows)]
 pub fn suspend(view: &WebView) {
@@ -882,13 +877,6 @@ pub fn set_low_memory(view: &WebView, on: bool) {
         MemoryUsageLevel::Normal
     });
 }
-
-#[cfg(not(windows))]
-pub fn suspend(_: &WebView) {}
-#[cfg(not(windows))]
-pub fn resume(_: &WebView) {}
-#[cfg(not(windows))]
-pub fn set_low_memory(_: &WebView, _: bool) {}
 
 #[cfg(windows)]
 #[allow(dead_code)] // only used in release builds

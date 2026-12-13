@@ -1406,12 +1406,18 @@ name = "lite-browser-shell"
 version = "0.1.0"
 dependencies = [
  "adblock",
+ "cc",
  "embed-resource",
+ "gtk",
+ "javascriptcore-rs",
+ "libc",
  "lite-browser-core",
+ "pkg-config",
  "serde_json",
  "sha2 0.10.9",
  "tao",
  "ureq",
+ "webkit2gtk",
  "webview2-com",
  "windows",
  "wry",

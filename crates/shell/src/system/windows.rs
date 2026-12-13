@@ -1,25 +1,18 @@
-//! Windows integration: one browser process per user that other launches hand their links
-//! to, registering as a browser, installing and uninstalling, native menus and memory signals.
-
-// The shell is Windows-only (WebView2), so this module is not gated.
+//! Windows integration: the profile mutex, the registry (default browser, Apps & features),
+//! installing, message boxes, native menus and memory readings.
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use serde_json::{Value, json};
 use tao::event_loop::EventLoopProxy;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, HWND,
 };
 use windows::core::{HSTRING, Interface, PCWSTR};
 
+use super::{APP_NAME, instance};
 use crate::UserEvent;
-
-pub const APP_NAME: &str = "Browse Lite";
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -34,183 +27,59 @@ fn fnv(s: &str) -> u64 {
         })
 }
 
-/// 128 unpredictable bits as hex, from the per-process random keys of `RandomState`.
-fn random_token() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    (0..2)
-        .map(|i| {
-            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-            h.write_u32(i);
-            h.write_u128(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos()),
-            );
-            format!("{:016x}", h.finish())
-        })
-        .collect()
-}
+// ----- profile lock -----
 
-// ----- single instance -----
-
-/// One browser process per profile. Launching the browser again, or clicking a link in
-/// another app, hands the URL to the running browser instead of starting a second one
-/// that would fight it over the session file.
-pub mod instance {
+/// A named mutex per profile marks the process that owns it.
+pub mod lock {
     use super::*;
 
-    const FILE: &str = "instance.json";
+    pub struct ProfileLock(HANDLE);
 
-    pub enum Claim {
-        /// This is the browser process; links from later launches arrive through it.
-        Primary(Primary),
-        /// The running browser took our links: exit.
-        HandedOff,
-        /// Another browser holds the profile but did not answer: run anyway.
-        Alone,
+    pub enum Lock {
+        Held(ProfileLock),
+        /// Another process holds the profile.
+        Taken,
+        Failed,
     }
 
-    pub struct Primary {
-        mutex: HANDLE,
-        file: PathBuf,
-        listener: Option<TcpListener>,
-        token: String,
-    }
-
-    pub fn claim(dir: &Path, urls: &[String]) -> Claim {
-        let name = HSTRING::from(format!(
+    fn name(dir: &Path) -> HSTRING {
+        HSTRING::from(format!(
             r"Local\BrowseLite.{:016x}",
             fnv(&dir.to_string_lossy())
-        ));
+        ))
+    }
+
+    pub fn acquire(dir: &Path) -> Lock {
         // SAFETY: plain Win32 calls; the handle is closed or kept for the process lifetime.
-        let mutex =
-            match unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, &name) } {
-                Ok(h) => h,
-                Err(_) => return Claim::Alone,
-            };
-        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            unsafe {
-                let _ = CloseHandle(mutex);
-            }
-            // The other browser may still be starting up: give it a few seconds to listen.
-            for _ in 0..25 {
-                if hand_off(dir, urls).is_ok() {
-                    return Claim::HandedOff;
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            return Claim::Alone;
-        }
-        let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) else {
-            return Claim::Alone;
-        };
-        let port = listener.local_addr().map_or(0, |a| a.port());
-        let token = random_token();
-        let file = dir.join(FILE);
-        let _ = fs::create_dir_all(dir);
-        let info = json!({ "port": port, "token": token, "pid": std::process::id() });
-        if fs::write(&file, info.to_string()).is_err() {
-            return Claim::Alone;
-        }
-        Claim::Primary(Primary {
-            mutex,
-            file,
-            listener: Some(listener),
-            token,
-        })
-    }
-
-    /// Whether a browser process is using the profile in `dir`.
-    pub fn is_running(dir: &Path) -> bool {
-        let name = HSTRING::from(format!(
-            r"Local\BrowseLite.{:016x}",
-            fnv(&dir.to_string_lossy())
-        ));
-        // SAFETY: as in `claim`.
         unsafe {
-            match windows::Win32::System::Threading::CreateMutexW(None, false, &name) {
-                Ok(h) => {
-                    let taken = GetLastError() == ERROR_ALREADY_EXISTS;
+            match windows::Win32::System::Threading::CreateMutexW(None, false, &name(dir)) {
+                Ok(h) if GetLastError() == ERROR_ALREADY_EXISTS => {
                     let _ = CloseHandle(h);
-                    taken
+                    Lock::Taken
                 }
-                Err(_) => false,
+                Ok(h) => Lock::Held(ProfileLock(h)),
+                Err(_) => Lock::Failed,
             }
         }
     }
 
-    impl Primary {
-        /// Starts taking links from later launches; each arrives as `UserEvent::Launched`.
-        pub fn listen(&mut self, proxy: EventLoopProxy<UserEvent>) {
-            let Some(listener) = self.listener.take() else {
-                return;
-            };
-            let token = self.token.clone();
-            std::thread::spawn(move || {
-                for stream in listener.incoming().flatten() {
-                    if let Some(urls) = receive(stream, &token)
-                        && proxy.send_event(UserEvent::Launched(urls)).is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-        }
+    pub fn in_use(dir: &Path) -> bool {
+        matches!(acquire(dir), Lock::Taken)
+    }
 
-        /// Gives up the profile so a new process (a restart) becomes the browser.
+    /// Lets process `pid` bring its window to the front.
+    pub fn allow_foreground(pid: u32) {
+        // SAFETY: plain Win32 call.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid) };
+    }
+
+    impl ProfileLock {
         pub fn release(self) {
-            let _ = fs::remove_file(&self.file);
             // SAFETY: the handle came from CreateMutexW and is closed once.
             unsafe {
-                let _ = CloseHandle(self.mutex);
+                let _ = CloseHandle(self.0);
             }
         }
-    }
-
-    /// Reads `token\n{"urls":[..]}\n`. Anything else (a web page probing localhost, say)
-    /// is dropped without a reply.
-    fn receive(stream: TcpStream, token: &str) -> Option<Vec<String>> {
-        stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-        let mut reply = stream.try_clone().ok()?;
-        let mut lines = BufReader::new(std::io::Read::take(stream, 64 * 1024)).lines();
-        if lines.next()?.ok()?.trim() != token {
-            return None;
-        }
-        let msg: Value = serde_json::from_str(&lines.next()?.ok()?).ok()?;
-        let urls = msg["urls"]
-            .as_array()?
-            .iter()
-            .filter_map(|u| u.as_str().map(String::from))
-            .collect();
-        reply.write_all(b"ok\n").ok()?;
-        Some(urls)
-    }
-
-    fn hand_off(dir: &Path, urls: &[String]) -> Result<(), String> {
-        let text = fs::read_to_string(dir.join(FILE)).map_err(|e| e.to_string())?;
-        let info: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        let port = info["port"].as_u64().ok_or("no port")? as u16;
-        let token = info["token"].as_str().ok_or("no token")?;
-        if let Some(pid) = info["pid"].as_u64() {
-            // Let the running browser bring its window to the front.
-            // SAFETY: plain Win32 call.
-            let _ = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid as u32)
-            };
-        }
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let mut s =
-            TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| e.to_string())?;
-        s.set_read_timeout(Some(Duration::from_secs(3)))
-            .map_err(|e| e.to_string())?;
-        writeln!(s, "{token}\n{}", json!({ "urls": urls })).map_err(|e| e.to_string())?;
-        let mut answer = String::new();
-        BufReader::new(s)
-            .read_line(&mut answer)
-            .map_err(|e| e.to_string())?;
-        (answer.trim() == "ok")
-            .then_some(())
-            .ok_or_else(|| "refused".into())
     }
 }
 
@@ -453,8 +322,8 @@ pub mod install {
 
     /// Whether this process runs the installed copy.
     pub fn is_installed_copy() -> bool {
-        match (std::env::current_exe(), exe()) {
-            (Ok(me), Some(installed)) => same_file(&me, &installed),
+        match (crate::system::current_exe(), exe()) {
+            (Some(me), Some(installed)) => same_file(&me, &installed),
             _ => false,
         }
     }
@@ -465,7 +334,7 @@ pub mod install {
 
     /// Copies this exe into place and registers it. Returns the installed exe.
     pub fn install() -> Result<PathBuf, String> {
-        let me = std::env::current_exe().map_err(|e| e.to_string())?;
+        let me = crate::system::current_exe().ok_or("cannot find this program")?;
         let (dir, exe) = dir().zip(exe()).ok_or("LOCALAPPDATA is not set")?;
         if !same_file(&me, &exe) {
             fs::create_dir_all(&dir)
@@ -618,51 +487,15 @@ pub fn message(text: &str, ok: bool) {
 /// Pop-up menus are native so they can spill over the page, which the toolbar's web view can't.
 pub mod menu {
     use super::*;
+    use crate::system::menu::Item;
+    use tao::platform::windows::WindowExtWindows;
+    use tao::window::Window;
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, MF_CHECKED, MF_GRAYED,
         MF_POPUP, MF_SEPARATOR, MF_STRING, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
         TPM_RIGHTBUTTON, TrackPopupMenu,
     };
-
-    pub enum Item {
-        Action {
-            id: u32,
-            label: String,
-            checked: bool,
-            enabled: bool,
-        },
-        Separator,
-        Sub {
-            label: String,
-            items: Vec<Item>,
-        },
-    }
-
-    impl Item {
-        pub fn new(id: u32, label: impl Into<String>) -> Item {
-            Item::Action {
-                id,
-                label: label.into(),
-                checked: false,
-                enabled: true,
-            }
-        }
-
-        pub fn checked(mut self, on: bool) -> Item {
-            if let Item::Action { checked, .. } = &mut self {
-                *checked = on;
-            }
-            self
-        }
-
-        pub fn enabled(mut self, on: bool) -> Item {
-            if let Item::Action { enabled, .. } = &mut self {
-                *enabled = on;
-            }
-            self
-        }
-    }
 
     unsafe fn build(items: &[Item]) -> windows::core::Result<HMENU> {
         // SAFETY: the caller destroys the returned menu, which destroys its submenus.
@@ -701,8 +534,14 @@ pub mod menu {
         }
     }
 
-    /// Shows the menu at `at` (screen pixels) or at the mouse, and returns the chosen id.
-    pub fn popup(hwnd: isize, items: &[Item], at: Option<(i32, i32)>) -> Option<u32> {
+    /// Shows the menu at `at` (logical pixels in the window) or at the mouse, and returns
+    /// the chosen id.
+    pub fn popup(window: &Window, items: &[Item], at: Option<(f64, f64)>) -> Option<u32> {
+        let scale = window.scale_factor();
+        let origin = window.inner_position().ok();
+        let at = at
+            .zip(origin)
+            .map(|((x, y), o)| (o.x + (x * scale) as i32, o.y + (y * scale) as i32));
         // SAFETY: Win32 calls on the UI thread; the menu is destroyed before returning.
         unsafe {
             let menu = build(items).ok()?;
@@ -711,7 +550,7 @@ pub mod menu {
                 let _ = GetCursorPos(&mut p);
                 (p.x, p.y)
             });
-            let hwnd = HWND(hwnd as *mut _);
+            let hwnd = HWND(window.hwnd() as *mut _);
             // Without this the menu doesn't close when clicking elsewhere.
             let _ = SetForegroundWindow(hwnd);
             let chosen = TrackPopupMenu(
@@ -745,30 +584,6 @@ pub mod memory {
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     use wry::WebView;
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Pressure {
-        Normal,
-        Moderate,
-        Critical,
-    }
-
-    /// Memory load (percent of RAM in use) at which the browser starts giving memory back.
-    const MODERATE_LOAD: u32 = 85;
-    const CRITICAL_LOAD: u32 = 93;
-    /// While memory stays short, the warning is repeated this often so tabs opened since
-    /// are trimmed too.
-    const REPEAT: Duration = Duration::from_secs(30);
-
-    pub fn pressure_for(load: u32, os_low: bool) -> Pressure {
-        if os_low || load >= CRITICAL_LOAD {
-            Pressure::Critical
-        } else if load >= MODERATE_LOAD {
-            Pressure::Moderate
-        } else {
-            Pressure::Normal
-        }
-    }
-
     /// Percent of physical memory in use.
     pub fn load() -> u32 {
         let mut status = MEMORYSTATUSEX {
@@ -779,34 +594,24 @@ pub mod memory {
         unsafe { GlobalMemoryStatusEx(&mut status) }.map_or(0, |_| status.dwMemoryLoad)
     }
 
-    /// Watches Windows' low-memory signal and the memory load, and sends
-    /// `UserEvent::Memory` when the level changes (and every 30 s while it is not normal).
-    pub fn watch(proxy: EventLoopProxy<UserEvent>) {
-        std::thread::spawn(move || {
-            // SAFETY: the handle is owned by this thread for the life of the process.
-            let low =
-                unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) }.ok();
-            let mut last = Pressure::Normal;
-            let mut since = std::time::Instant::now();
-            loop {
-                let os_low = low.is_some_and(|h| {
-                    let mut state = windows::core::BOOL(0);
-                    // SAFETY: valid handle and out pointer.
-                    unsafe { QueryMemoryResourceNotification(h, &mut state) }.is_ok()
-                        && state.as_bool()
-                });
-                let load = load();
-                let level = pressure_for(load, os_low);
-                if level != last || (level != Pressure::Normal && since.elapsed() >= REPEAT) {
-                    if proxy.send_event(UserEvent::Memory(level, load)).is_err() {
-                        break;
-                    }
-                    last = level;
-                    since = std::time::Instant::now();
-                }
-                std::thread::sleep(Duration::from_secs(5));
-            }
-        });
+    /// Windows' low-memory notification.
+    pub struct LowSignal(Option<HANDLE>);
+
+    impl LowSignal {
+        pub fn new() -> LowSignal {
+            // SAFETY: the handle is kept for the life of the process.
+            LowSignal(
+                unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) }.ok(),
+            )
+        }
+
+        pub fn is_low(&self) -> bool {
+            self.0.is_some_and(|h| {
+                let mut state = windows::core::BOOL(0);
+                // SAFETY: valid handle and out pointer.
+                unsafe { QueryMemoryResourceNotification(h, &mut state) }.is_ok() && state.as_bool()
+            })
+        }
     }
 
     fn private_bytes(pid: u32) -> Option<u64> {
@@ -932,33 +737,11 @@ pub mod memory {
         #[cfg(not(debug_assertions))]
         let _ = started;
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn pressure_levels() {
-            assert_eq!(pressure_for(50, false), Pressure::Normal);
-            assert_eq!(pressure_for(86, false), Pressure::Moderate);
-            assert_eq!(pressure_for(95, false), Pressure::Critical);
-            assert_eq!(pressure_for(40, true), Pressure::Critical);
-            assert!(load() > 0 && load() <= 100);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tokens_are_random_hex() {
-        let (a, b) = (random_token(), random_token());
-        assert_eq!(a.len(), 32);
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(a, b);
-    }
 
     #[test]
     fn registry_values_round_trip() {

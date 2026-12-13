@@ -3,9 +3,9 @@ name = "lite-browser-shell"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Browse Lite: a Windows browser (WebView2) that keeps memory use low, driven by the core's live-tab pool"
+description = "Browse Lite: a browser for Windows (WebView2) and Linux (WebKitGTK) that keeps memory use low, driven by the core's live-tab pool"
 
-# The app is called Browse Lite; the exe is browse-lite.exe.
+# The app is called Browse Lite; the program is browse-lite (browse-lite.exe on Windows).
 [[bin]]
 name = "browse-lite"
 path = "src/main.rs"
@@ -18,6 +18,11 @@ serde_json = "1"
 adblock = "0.13"
 ureq = "3"
 sha2 = "0.10"
+
+[target.'cfg(target_os = "linux")'.build-dependencies]
+# Builds the WebKitGTK web process extension (linux/web-extension.c).
+cc = "1"
+pkg-config = "0.3"
 
 [target.'cfg(windows)'.build-dependencies]
 # Embeds the icon and version information (name shown in Task Manager) into the exe.
@@ -39,3 +44,14 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Same versions wry and tao use, for the WebKitGTK view behind each wry view, menus and dialogs.
+gtk = "0.19"
+# 2.40: running scripts in a script world of the browser's own (saved passwords).
+webkit2gtk = { version = "3.1", features = ["v2_40"] }
+javascriptcore = { package = "javascriptcore-rs", version = "2.1" }
+# kill(2), to freeze and thaw page processes.
+libc = "0.2"
+# The filter lists in WebKit's content-blocker format.
+adblock = { version = "0.13", features = ["content-blocking"] }

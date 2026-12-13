@@ -658,7 +658,14 @@ impl Downloads {
             .filter_map(|d| {
                 // Downloads of an earlier run can't continue: show them as failed.
                 let state = match d["state"].as_str()? {
-                    "progress" | "paused" => "failed",
+                    "progress" | "paused" => {
+                        // On Linux the browser fetches downloads itself, into `<file>.part`.
+                        #[cfg(target_os = "linux")]
+                        if let Some(file) = d["path"].as_str().filter(|p| !p.is_empty()) {
+                            let _ = fs::remove_file(format!("{file}.part"));
+                        }
+                        "failed"
+                    }
                     s => s,
                 };
                 Some(Download {

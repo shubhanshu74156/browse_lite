@@ -1,4 +1,5 @@
-//! Browse Lite for Windows: a window with a tab strip, whose pages are WebView2 views.
+//! Browse Lite: a window with a tab strip, whose pages are web views (WebView2 on Windows,
+//! WebKitGTK on Linux).
 //!
 //! The shell owns no tab logic. It turns clicks and page notifications into core
 //! [`Event`]s and carries out the [`EngineCommand`]s the core answers with, so the
@@ -68,6 +69,10 @@ pub enum UserEvent {
     Favicon(TabId, String),
     /// JSON from the script injected into pages, or a shortcut pressed in a page.
     PageMessage(TabId, String),
+    /// Linux: a page signed in; ask in the toolbar whether to save the password (question
+    /// id, question). WebView2 saves passwords itself on Windows.
+    #[cfg_attr(windows, allow(dead_code))]
+    SavePassword(TabId, u64, String),
     /// The page's history changed: back/forward state, or an in-page URL change (pushState).
     HistoryChanged(TabId),
     /// The page entered or left fullscreen (e.g. a video's fullscreen button).
@@ -144,6 +149,9 @@ struct App {
     summon_pending: Option<TabId>,
     /// Section shown in the panel, when it is open.
     panel_open: Option<String>,
+    /// A "save password?" question for a tab, shown in the toolbar while that tab is
+    /// active: (tab, question id, question).
+    save_password: Option<(TabId, u64, String)>,
     panel_section: String,
     history_query: String,
     views: HashMap<TabId, WebView>,
@@ -197,6 +205,7 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
+    let _ = system::current_exe(); // remember it before an update can rename the file
     let data_dir = data_dir();
     let in_data = |name: &str| data_dir.as_ref().map(|d| d.join(name));
     let settings = Settings::load(in_data("settings.json"));
@@ -207,7 +216,10 @@ fn run() -> Result<(), String> {
             return match system::install::install() {
                 Ok(exe) => {
                     system::message(
-                        "Browse Lite is installed. Find it in the Start menu.\n\nTo open web links in it, choose Make default browser in its settings.",
+                        &format!(
+                            "Browse Lite is installed. Find it in {}.\n\nTo open web links in it, choose Make default browser in its settings.",
+                            APP_MENU
+                        ),
                         true,
                     );
                     let _ = std::process::Command::new(exe).spawn();
@@ -247,32 +259,37 @@ fn run() -> Result<(), String> {
         p.listen(proxy.clone());
     }
     system::memory::watch(proxy.clone());
-    use tao::platform::windows::WindowBuilderExtWindows;
     let window = WindowBuilder::new()
         .with_title(if args.private {
             "Browse Lite (Private)"
         } else {
             "Browse Lite"
         })
-        // The icon embedded in the exe (assets/app.rc), for the title bar and taskbar.
-        .with_window_icon({
-            use tao::platform::windows::IconExtWindows;
-            tao::window::Icon::from_resource(1, None).ok()
-        })
         // No title bar: the tab strip moves the window and has its own minimize, maximize
-        // and close buttons, shown when the mouse is over them. The shadow keeps the
-        // window's resizable edges.
+        // and close buttons, shown when the mouse is over them.
         .with_decorations(false)
-        .with_undecorated_shadow(true)
         .with_inner_size(LogicalSize::new(1200.0, 800.0))
-        .with_min_inner_size(LogicalSize::new(480.0, 300.0))
+        .with_min_inner_size(LogicalSize::new(480.0, 300.0));
+    #[cfg(windows)]
+    let window = {
+        use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
+        window
+            // The icon embedded in the exe (assets/app.rc), for the title bar and taskbar.
+            .with_window_icon(tao::window::Icon::from_resource(1, None).ok())
+            // The shadow keeps the window's resizable edges.
+            .with_undecorated_shadow(true)
+    };
+    let window = window
         .build(&event_loop)
         .map_err(|e| format!("could not create the window: {e}"))?;
+    #[cfg(target_os = "linux")]
+    set_linux_icon(&window);
 
     let mut context = WebContext::new(in_data("webview"));
     let blocker = Rc::new(blocker::Blocker::load(in_data("adblock")));
     blocker.set_enabled(settings.adblock);
     blocker.refresh_in_background(proxy.clone());
+    views::adblock_start(&blocker);
 
     let ipc_view = |context: &mut WebContext,
                     html: &str,
@@ -280,17 +297,15 @@ fn run() -> Result<(), String> {
                     wrap: fn(String) -> UserEvent|
      -> Result<WebView, String> {
         let p = proxy.clone();
-        WebViewBuilder::new_with_web_context(context)
+        let builder = WebViewBuilder::new_with_web_context(context)
             .with_html(html)
             .with_visible(visible)
             .with_focused(false)
             .with_ipc_handler(move |req| {
                 let _ = p.send_event(wrap(req.body().clone()));
-            })
-            .build_as_child(&window)
-            .map_err(|e| {
-                format!("could not start WebView2: {e}\n\nInstall the WebView2 Runtime from https://go.microsoft.com/fwlink/p/?LinkId=2124703")
-            })
+            });
+        views::build_child(builder, &window)
+            .map_err(|e| format!("could not start the web engine: {e}\n\n{ENGINE_HELP}"))
     };
     let chrome = ipc_view(
         &mut context,
@@ -337,6 +352,7 @@ fn run() -> Result<(), String> {
         summon: None,
         summon_pending: None,
         panel_open: None,
+        save_password: None,
         panel_section: "bookmarks".into(),
         history_query: String::new(),
         views: HashMap::new(),
@@ -433,9 +449,48 @@ fn run() -> Result<(), String> {
     });
 }
 
+/// Where to find the app once installed, for messages.
+#[cfg(windows)]
+const APP_MENU: &str = "the Start menu";
+#[cfg(target_os = "linux")]
+const APP_MENU: &str = "your applications menu";
+
+/// What to do when the web engine is missing or broken.
+#[cfg(windows)]
+const ENGINE_HELP: &str =
+    "Install the WebView2 Runtime from https://go.microsoft.com/fwlink/p/?LinkId=2124703";
+#[cfg(target_os = "linux")]
+const ENGINE_HELP: &str =
+    "Install WebKitGTK (on Debian and Ubuntu: sudo apt install libwebkit2gtk-4.1-0).";
+
+/// The window icon on Linux: the logo, as desktop entries name it (`browse-lite`) only for
+/// installed copies.
+#[cfg(target_os = "linux")]
+fn set_linux_icon(window: &Window) {
+    use gtk::gdk_pixbuf::PixbufLoader;
+    use gtk::prelude::*;
+    use tao::platform::unix::WindowExtUnix;
+    let loader = PixbufLoader::new();
+    if loader
+        .write(include_bytes!("../assets/logo-256.png"))
+        .is_ok()
+        && loader.close().is_ok()
+        && let Some(icon) = loader.pixbuf()
+    {
+        window.gtk_window().set_icon(Some(&icon));
+    }
+}
+
+/// Where the profile lives on Linux: $XDG_DATA_HOME/browse-lite (~/.local/share/browse-lite).
+#[cfg(target_os = "linux")]
+fn data_dir() -> Option<PathBuf> {
+    system::linux_data_home().map(|d| d.join("browse-lite"))
+}
+
 /// Where the profile lives: %LOCALAPPDATA%rowse-lite. Data from before the rename
 /// (%LOCALAPPDATA%ite-browser) is moved there on first start; while another copy still
 /// uses the old folder it can't be moved, and the old folder is used instead.
+#[cfg(windows)]
 fn data_dir() -> Option<PathBuf> {
     let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
     let (new, old) = (base.join("browse-lite"), base.join("lite-browser"));
@@ -793,7 +848,7 @@ impl App {
 
     /// Ctrl+Shift+N: a separate private browser process.
     fn private_window(&self) {
-        if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe) = system::current_exe() {
             let _ = std::process::Command::new(exe).arg("--private").spawn();
         }
     }
@@ -821,6 +876,13 @@ impl App {
             eprintln!("event: {ev:?}");
         }
         match ev {
+            UserEvent::SavePassword(tab, id, question) => {
+                // A newer question replaces an unanswered one.
+                if let Some((_, old, _)) = self.save_password.replace((tab, id, question)) {
+                    views::save_password_answer(old, false);
+                }
+                self.render();
+            }
             UserEvent::Chrome(json) => {
                 let Ok(msg) = serde_json::from_str::<Value>(&json) else {
                     return false;
@@ -975,6 +1037,12 @@ impl App {
                     }
                     Some("key") => return self.shortcut(&msg),
                     Some("cosmetic") => self.hide_ads(id, &msg),
+                    // Linux: the page reports its icon (WebView2 does on Windows).
+                    Some("favicon") => {
+                        if let Some(href) = msg["href"].as_str() {
+                            return self.user_event(UserEvent::Favicon(id, href.to_string()));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -993,6 +1061,7 @@ impl App {
             }
             UserEvent::FiltersReady(bytes) => {
                 self.blocker.install(&bytes);
+                views::adblock_rules_changed();
                 self.render();
             }
             UserEvent::Launched(urls) => {
@@ -1072,7 +1141,7 @@ impl App {
         if let Some(p) = self.primary.take() {
             p.release();
         }
-        if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe) = system::current_exe() {
             let flags: Vec<String> = std::env::args()
                 .skip(1)
                 .filter(|a| a.starts_with("--"))
@@ -1189,6 +1258,18 @@ impl App {
                 let at = msg["x"].as_f64().zip(msg["y"].as_f64());
                 self.spaces_menu(at);
             }
+            Some("savePassword") => {
+                let id = msg["id"].as_u64().unwrap_or(0);
+                if self
+                    .save_password
+                    .as_ref()
+                    .is_some_and(|(_, q, _)| *q == id)
+                {
+                    self.save_password = None;
+                }
+                views::save_password_answer(id, msg["save"].as_bool().unwrap_or(false));
+                self.render();
+            }
             Some("spaceName") => {
                 let kind = msg["kind"].as_str().unwrap_or("");
                 let name = msg["name"].as_str().unwrap_or("");
@@ -1211,9 +1292,7 @@ impl App {
                 if let Some(id) = self.core.active_tab() {
                     let url = self.core.tab(id).map(|t| t.url.clone()).unwrap_or_default();
                     self.blocker.toggle_site(&url);
-                    if let Some(v) = self.views.get(&id) {
-                        let _ = v.reload();
-                    }
+                    views::adblock_site_toggled(self.views.get(&id));
                     self.render();
                 }
             }
@@ -1393,6 +1472,9 @@ impl App {
     }
 
     fn forget_tab(&mut self, id: TabId) {
+        if let Some((_, q, _)) = self.save_password.take_if(|(tab, _, _)| *tab == id) {
+            views::save_password_answer(q, false);
+        }
         self.nav.remove(&id);
         self.scroll.remove(&id);
         self.pending_scroll.remove(&id);
@@ -1593,14 +1675,8 @@ impl App {
 
     /// Shows a native menu at `at` (toolbar coordinates) or at the mouse.
     fn popup_menu(&mut self, items: &[Item], at: Option<(f64, f64)>) -> Option<u32> {
-        use tao::platform::windows::WindowExtWindows;
         self.hide_suggestions();
-        let scale = self.window.scale_factor();
-        let origin = self.window.inner_position().ok();
-        let at = at
-            .zip(origin)
-            .map(|((x, y), o)| (o.x + (x * scale) as i32, o.y + (y * scale) as i32));
-        system::menu::popup(self.window.hwnd(), items, at)
+        system::menu::popup(&self.window, items, at)
     }
 
     fn spaces_menu(&mut self, at: Option<(f64, f64)>) {
@@ -1990,7 +2066,13 @@ impl App {
                 self.load_panel();
             }
             Some("dl") => {
-                let index = msg["i"].as_u64().unwrap_or(u64::MAX) as usize;
+                // By key when it has one: a new download shifts the list's indexes.
+                let key = msg["key"].as_u64().filter(|&k| k != 0);
+                let index = match key {
+                    Some(k) => self.downloads.items.iter().position(|x| x.key == k),
+                    None => msg["i"].as_u64().map(|i| i as usize),
+                }
+                .unwrap_or(usize::MAX);
                 let Some(d) = self.downloads.items.get(index).cloned() else {
                     return false;
                 };
@@ -2028,7 +2110,7 @@ impl App {
                 // Links should open the installed copy when there is one, not a build folder.
                 let exe = system::install::exe()
                     .filter(|e| e.is_file())
-                    .or_else(|| std::env::current_exe().ok());
+                    .or_else(system::current_exe);
                 match exe.map(|e| system::browser::register(&e)) {
                     Some(Ok(())) => system::browser::open_default_apps(),
                     Some(Err(e)) => system::message(&e, false),
@@ -2090,9 +2172,10 @@ impl App {
                     self.load_panel();
                     return false;
                 }
-                if system::ask(
-                    "Browse Lite is installed and in the Start menu.\n\nRestart now from the installed copy? Your tabs will reopen.",
-                ) {
+                if system::ask(&format!(
+                    "Browse Lite is installed and in {}.\n\nRestart now from the installed copy? Your tabs will reopen.",
+                    APP_MENU
+                )) {
                     self.shutdown();
                     self.restarting = true;
                     if let Some(p) = self.primary.take() {
@@ -2112,6 +2195,7 @@ impl App {
         match key {
             "adblock" => {
                 self.blocker.set_enabled(self.settings.adblock);
+                views::adblock_settings_changed();
                 self.render();
             }
             "memory" | "memoryLimit" if !self.policy_from_flags => {
@@ -2548,6 +2632,11 @@ impl App {
                 Pressure::Critical => "critical".into(),
             },
             "memoryLoad": self.pressure.1,
+            "savePassword": self
+                .save_password
+                .as_ref()
+                .filter(|(tab, _, _)| Some(*tab) == active)
+                .map(|(_, id, question)| json!({ "id": id, "text": question })),
             "updateReady": match &self.update {
                 update::Status::Ready(v) => Value::from(v.as_str()),
                 _ => Value::Null,
@@ -2702,8 +2791,9 @@ fn arg_to_url(arg: &str, search: &str) -> String {
         && let Ok(full) = std::fs::canonicalize(path)
     {
         let s = full.to_string_lossy().replace('\\', "/");
-        // canonicalize gives a \\?\C:\... path; file URLs want file:///C:/...
-        let s = s.trim_start_matches("//?/");
+        // canonicalize gives a \\?\C:\... path on Windows and /home/... on Linux; file
+        // URLs want file:///C:/... and file:///home/...
+        let s = s.trim_start_matches("//?/").trim_start_matches('/');
         let encoded: String = s
             .chars()
             .map(|c| match c {
@@ -2724,6 +2814,8 @@ fn report_fatal(msg: &str) {
     eprintln!("error: {msg}");
     #[cfg(all(windows, not(debug_assertions)))]
     views::message_box("Browse Lite", msg);
+    #[cfg(all(target_os = "linux", not(debug_assertions)))]
+    system::message(msg, false);
 }
 
 #[cfg(test)]

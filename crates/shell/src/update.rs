@@ -4,8 +4,12 @@
 //! (`LITE_BROWSER_UPDATE_URL`):
 //!
 //! ```json
-//! { "version": "0.2.0", "url": "https://example.com/browse-lite-0.2.0.exe", "sha256": "<64 hex>" }
+//! { "version": "0.2.0", "url": "https://example.com/browse-lite-0.2.0.exe", "sha256": "<64 hex>",
+//!   "linux": { "url": "https://example.com/browse-lite-0.2.0-linux", "sha256": "<64 hex>" } }
 //! ```
+//!
+//! `url` and `sha256` are the Windows build; Linux copies update only from `linux`, and
+//! treat a manifest without it as having nothing for them.
 //!
 //! A newer version is downloaded next to the running exe, checked against the SHA-256,
 //! and swapped in (Windows lets a running exe be renamed, not deleted). The new version
@@ -86,8 +90,11 @@ fn run(manifest_url: &str, proxy: &EventLoopProxy<UserEvent>) -> Result<Status, 
     if !is_newer(&m.version, VERSION) {
         return Ok(Status::UpToDate);
     }
+    let Some((url, sha256)) = m.download else {
+        return Ok(Status::UpToDate); // no build of this version for this platform
+    };
     let _ = proxy.send_event(UserEvent::Update(Status::Downloading(m.version.clone())));
-    let bytes = ureq::get(&m.url)
+    let bytes = ureq::get(&url)
         .call()
         .map_err(|e| format!("download failed: {e}"))?
         .body_mut()
@@ -95,17 +102,23 @@ fn run(manifest_url: &str, proxy: &EventLoopProxy<UserEvent>) -> Result<Status, 
         .limit(MAX_SIZE)
         .read_to_vec()
         .map_err(|e| format!("download failed: {e}"))?;
-    verify(&bytes, &m.sha256)?;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    verify(&bytes, &sha256)?;
+    let exe = crate::system::current_exe().ok_or("cannot find this program")?;
     swap_in(&exe, &bytes)?;
     Ok(Status::Ready(m.version))
 }
 
 struct Manifest {
     version: String,
-    url: String,
-    sha256: String,
+    /// The download for this platform (address, SHA-256), if the version has one.
+    download: Option<(String, String)>,
 }
+
+/// Where this platform's download is in the manifest: `None` for the top level.
+#[cfg(windows)]
+const PLATFORM_SECTION: Option<&str> = None;
+#[cfg(target_os = "linux")]
+const PLATFORM_SECTION: Option<&str> = Some("linux");
 
 fn fetch_manifest(url: &str) -> Result<Manifest, String> {
     if !url.starts_with("https://") {
@@ -119,30 +132,39 @@ fn fetch_manifest(url: &str) -> Result<Manifest, String> {
         .limit(64 * 1024)
         .read_to_string()
         .map_err(|e| format!("could not read the update information: {e}"))?;
-    parse_manifest(&text)
+    parse_manifest(&text, PLATFORM_SECTION)
 }
 
-fn parse_manifest(text: &str) -> Result<Manifest, String> {
+fn parse_manifest(text: &str, section: Option<&str>) -> Result<Manifest, String> {
     let v: Value =
         serde_json::from_str(text).map_err(|_| "the update information is not valid JSON")?;
-    let field = |k: &str| {
+    let field = |v: &Value, k: &str| {
         v[k].as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from)
     };
-    let version = field("version").ok_or("the update information has no version")?;
-    let url = field("url")
+    let version = field(&v, "version").ok_or("the update information has no version")?;
+    let build = match section {
+        None => &v,
+        Some(name) if v[name].is_object() => &v[name],
+        Some(_) => {
+            return Ok(Manifest {
+                version,
+                download: None,
+            });
+        }
+    };
+    let url = field(build, "url")
         .filter(|u| u.starts_with("https://"))
         .ok_or("the update information has no https download address")?;
-    let sha256 = field("sha256")
+    let sha256 = field(build, "sha256")
         .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
         .ok_or("the update information has no valid SHA-256")?
         .to_ascii_lowercase();
     Ok(Manifest {
         version,
-        url,
-        sha256,
+        download: Some((url, sha256)),
     })
 }
 
@@ -169,6 +191,12 @@ fn swap_in(exe: &Path, bytes: &[u8]) -> Result<(), String> {
     let new = side_file(exe, ".new");
     let old = side_file(exe, ".old");
     fs::write(&new, bytes).map_err(|e| format!("could not save the update: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("could not save the update: {e}"))?;
+    }
     let _ = fs::remove_file(&old);
     if let Err(e) = fs::rename(exe, &old) {
         let _ = fs::remove_file(&new);
@@ -184,7 +212,7 @@ fn swap_in(exe: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// Deletes the previous version left behind by an update (it can't be deleted while it runs).
 pub fn clean_up() {
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = crate::system::current_exe() {
         let _ = fs::remove_file(side_file(&exe, ".old"));
         let _ = fs::remove_file(side_file(&exe, ".new"));
     }
@@ -226,26 +254,53 @@ mod tests {
     #[test]
     fn manifest_must_be_https_with_a_hash() {
         let hash = "a".repeat(64);
-        let ok = parse_manifest(&format!(
-            r#"{{"version":"1.2.3","url":"https://x.test/a.exe","sha256":"{}"}}"#,
-            hash.to_uppercase()
-        ))
+        let ok = parse_manifest(
+            &format!(
+                r#"{{"version":"1.2.3","url":"https://x.test/a.exe","sha256":"{}"}}"#,
+                hash.to_uppercase()
+            ),
+            None,
+        )
         .unwrap();
+        assert_eq!(ok.version, "1.2.3");
         assert_eq!(
-            (ok.version.as_str(), ok.sha256.as_str()),
-            ("1.2.3", hash.as_str())
+            ok.download,
+            Some(("https://x.test/a.exe".to_string(), hash.clone()))
         );
         assert!(
-            parse_manifest(&format!(
-                r#"{{"version":"1","url":"http://x.test/a.exe","sha256":"{hash}"}}"#
-            ))
+            parse_manifest(
+                &format!(r#"{{"version":"1","url":"http://x.test/a.exe","sha256":"{hash}"}}"#),
+                None
+            )
             .is_err()
         );
         assert!(
-            parse_manifest(r#"{"version":"1","url":"https://x.test/a.exe","sha256":"abc"}"#)
-                .is_err()
+            parse_manifest(
+                r#"{"version":"1","url":"https://x.test/a.exe","sha256":"abc"}"#,
+                None
+            )
+            .is_err()
         );
-        assert!(parse_manifest("nope").is_err());
+        assert!(parse_manifest("nope", None).is_err());
+    }
+
+    #[test]
+    fn linux_updates_only_from_its_own_section() {
+        let hash = "b".repeat(64);
+        let windows_only =
+            format!(r#"{{"version":"2","url":"https://x.test/a.exe","sha256":"{hash}"}}"#);
+        let m = parse_manifest(&windows_only, Some("linux")).unwrap();
+        assert_eq!((m.version.as_str(), m.download), ("2", None));
+
+        let both = format!(
+            r#"{{"version":"2","url":"https://x.test/a.exe","sha256":"{hash}","linux":{{"url":"https://x.test/a-linux","sha256":"{hash}"}}}}"#
+        );
+        let m = parse_manifest(&both, Some("linux")).unwrap();
+        assert_eq!(m.download.unwrap().0, "https://x.test/a-linux");
+        let m = parse_manifest(&both, None).unwrap();
+        assert_eq!(m.download.unwrap().0, "https://x.test/a.exe");
+        let bad = r#"{"version":"2","linux":{"url":"http://x.test/a","sha256":"x"}}"#;
+        assert!(parse_manifest(bad, Some("linux")).is_err());
     }
 
     #[test]
