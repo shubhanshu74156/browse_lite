@@ -698,11 +698,35 @@ mod tests {
         (0..400_000u32).map(|i| (i * 7 % 251) as u8).collect()
     }
 
-    fn dest(name: &str) -> PathBuf {
+    /// A file in a fresh folder of its own, removed with the folder when dropped.
+    struct Dest(PathBuf);
+
+    impl std::ops::Deref for Dest {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for Dest {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Dest {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.parent() {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    fn dest(name: &str) -> Dest {
         let dir = std::env::temp_dir().join(format!("bl-fetch-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir.join("file.bin")
+        Dest(dir.join("file.bin"))
     }
 
     fn download(url: String, dest: &Path) -> (Control, mpsc::Receiver<Progress>) {

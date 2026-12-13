@@ -18,7 +18,10 @@ memory back on its own.
 **Memory**
 - Each tab is *live*, *frozen* (paused, still in memory) or *unloaded* (saved data only).
   The toolbar shows how many are in each state.
-- Three memory profiles: **Memory saver**, **Balanced** and **Performance**.
+- Three memory profiles: **Memory saver**, **Balanced** and **Performance**. On Linux a
+  frozen tab keeps nearly all of its memory (WebKitGTK cannot hand it back the way
+  WebView2 does), so Balanced there keeps one frozen tab and unloads idle tabs after 10–30
+  minutes instead of an hour.
 - An optional memory limit for open tabs (1–8 GB).
 - Reacts to the system's low-memory signal (Windows' memory notification, Linux's
   memory pressure information) and to overall memory use, and shows a warning in the
@@ -107,6 +110,13 @@ Differences from Windows:
 - A desktop with GTK 3 and WebKitGTK 4.1, version 2.40 or later (on Debian and Ubuntu:
   `libwebkit2gtk-4.1-0`). Saved passwords also need a keyring service (GNOME Keyring or
   KWallet), which desktops normally run.
+- For video and audio (YouTube and most streaming sites), the GStreamer plugins WebKit
+  plays media with: on Debian and Ubuntu, `gstreamer1.0-plugins-good`,
+  `gstreamer1.0-plugins-bad` and `gstreamer1.0-libav`. Without the last two, sites report
+  that the browser can't play the video. The browser checks for them a few seconds after
+  it starts and, when some are missing, offers in the toolbar to install them through
+  PackageKit (which asks for your password), or gives the command to run. "Not now" stops
+  the offer; Settings still has an Install button while codecs are missing.
 - To build: [Rust](https://rustup.rs) (stable, 2024 edition), a C compiler and the
   development files:
 
@@ -224,6 +234,7 @@ crates/
     src/views.rs      page views; WebView2 parts (freezing, blocking, find, downloads...)
     src/views/linux.rs        the same with WebKitGTK
     src/views/linux/          downloader (fetch.rs), saved passwords (passwords.rs, keyring.rs)
+    src/media.rs              Linux: checks for the codecs videos need, installs missing ones
     src/system/mod.rs         single instance, menus, memory signals (shared)
     src/system/windows.rs     registry, install, default browser, Win32 menus and memory
     src/system/linux.rs       desktop entry, install, xdg-settings, GTK menus, /proc

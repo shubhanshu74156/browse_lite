@@ -405,17 +405,19 @@ pub const SEARCH_ENGINES: &[(&str, &str, &str)] = &[
 /// Choices for the memory limit setting, in MB (0 = no limit).
 pub const MEMORY_LIMITS: &[u32] = &[0, 1024, 2048, 4096, 8192];
 
+/// Linux unloads sooner: a frozen page there keeps nearly all its memory (see `memory_policy`).
+#[cfg(target_os = "linux")]
+const BALANCED_TEXT: &str = "Up to 5 tabs loaded; idle tabs unload after 10–30 minutes.";
+#[cfg(not(target_os = "linux"))]
+const BALANCED_TEXT: &str = "Up to 5 tabs loaded; idle tabs unload after an hour.";
+
 pub const MEMORY_PROFILES: &[(&str, &str, &str)] = &[
     (
         "saver",
         "Memory saver",
         "Up to 3 tabs loaded; idle tabs unload after 20 minutes.",
     ),
-    (
-        "balanced",
-        "Balanced",
-        "Up to 5 tabs loaded; idle tabs unload after an hour.",
-    ),
+    ("balanced", "Balanced", BALANCED_TEXT),
     (
         "performance",
         "Performance",
@@ -433,6 +435,8 @@ pub struct Settings {
     /// Cap on the memory of loaded tabs, in MB; 0 means no cap.
     pub memory_limit: u32,
     pub auto_update: bool,
+    /// Linux: offer to install missing media codecs at startup (off after "Not now").
+    pub media_check: bool,
     path: Option<PathBuf>,
 }
 
@@ -465,6 +469,7 @@ impl Settings {
                 .filter(|m| MEMORY_LIMITS.contains(m))
                 .unwrap_or(0),
             auto_update: v["autoUpdate"].as_bool().unwrap_or(true),
+            media_check: v["mediaCheck"].as_bool().unwrap_or(true),
             path,
         }
     }
@@ -480,6 +485,7 @@ impl Settings {
             "search": self.search, "home": self.home, "adblock": self.adblock,
             "memory": self.memory, "bookmarksBar": self.bookmarks_bar,
             "memoryLimit": self.memory_limit, "autoUpdate": self.auto_update,
+            "mediaCheck": self.media_check,
         })
     }
 
@@ -499,6 +505,7 @@ impl Settings {
                 self.memory_limit = n.as_u64().unwrap_or(0) as u32;
             }
             ("autoUpdate", Value::Bool(b)) => self.auto_update = *b,
+            ("mediaCheck", Value::Bool(b)) => self.media_check = *b,
             _ => return false,
         }
         self.save();

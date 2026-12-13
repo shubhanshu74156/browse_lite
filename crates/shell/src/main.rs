@@ -11,6 +11,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod blocker;
+#[cfg(target_os = "linux")]
+mod media;
 mod storage;
 mod system;
 mod update;
@@ -73,6 +75,9 @@ pub enum UserEvent {
     /// id, question). WebView2 saves passwords itself on Windows.
     #[cfg_attr(windows, allow(dead_code))]
     SavePassword(TabId, u64, String),
+    /// Linux: whether the codecs videos need are installed, or how installing them goes.
+    #[cfg(target_os = "linux")]
+    Media(media::Status),
     /// The page's history changed: back/forward state, or an in-page URL change (pushState).
     HistoryChanged(TabId),
     /// The page entered or left fullscreen (e.g. a video's fullscreen button).
@@ -152,6 +157,11 @@ struct App {
     /// A "save password?" question for a tab, shown in the toolbar while that tab is
     /// active: (tab, question id, question).
     save_password: Option<(TabId, u64, String)>,
+    /// Linux: the codecs videos need, and whether their toolbar bar was closed.
+    #[cfg(target_os = "linux")]
+    media: media::Status,
+    #[cfg(target_os = "linux")]
+    media_hidden: bool,
     panel_section: String,
     history_query: String,
     views: HashMap<TabId, WebView>,
@@ -205,6 +215,11 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some(media::CHECK_FLAG) {
+        media::print_missing();
+        return Ok(());
+    }
     let _ = system::current_exe(); // remember it before an update can rename the file
     let data_dir = data_dir();
     let in_data = |name: &str| data_dir.as_ref().map(|d| d.join(name));
@@ -255,6 +270,8 @@ fn run() -> Result<(), String> {
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    #[cfg(target_os = "linux")]
+    media::check_soon(proxy.clone());
     if let Some(p) = &mut primary {
         p.listen(proxy.clone());
     }
@@ -353,6 +370,10 @@ fn run() -> Result<(), String> {
         summon_pending: None,
         panel_open: None,
         save_password: None,
+        #[cfg(target_os = "linux")]
+        media: media::Status::Unknown,
+        #[cfg(target_os = "linux")]
+        media_hidden: false,
         panel_section: "bookmarks".into(),
         history_query: String::new(),
         views: HashMap::new(),
@@ -519,6 +540,16 @@ fn memory_policy(profile: &str, limit_mb: u32) -> MemoryPolicy {
             discard_after_secs: 4 * 60 * 60,
             ..desktop
         },
+        // WebKitGTK has nothing like WebView2's TrySuspend, which also hands memory back: a
+        // frozen page keeps nearly all of its memory, so only unloading frees it. Linux keeps
+        // one frozen tab, for going straight back, and unloads the rest sooner.
+        #[cfg(target_os = "linux")]
+        _ => MemoryPolicy {
+            max_suspended: 1,
+            discard_after_secs: 30 * 60,
+            ..desktop
+        },
+        #[cfg(not(target_os = "linux"))]
         _ => desktop,
     };
     MemoryPolicy {
@@ -1103,6 +1134,14 @@ impl App {
                     self.load_panel();
                 }
             }
+            #[cfg(target_os = "linux")]
+            UserEvent::Media(status) => {
+                self.media = status;
+                if self.panel_open.as_deref() == Some("settings") {
+                    self.load_panel();
+                }
+                self.render();
+            }
             UserEvent::Update(status) => {
                 self.update = status;
                 if self.panel_open.as_deref() == Some("settings") {
@@ -1258,16 +1297,24 @@ impl App {
                 let at = msg["x"].as_f64().zip(msg["y"].as_f64());
                 self.spaces_menu(at);
             }
-            Some("savePassword") => {
-                let id = msg["id"].as_u64().unwrap_or(0);
-                if self
-                    .save_password
-                    .as_ref()
-                    .is_some_and(|(_, q, _)| *q == id)
-                {
-                    self.save_password = None;
+            Some("ask") => {
+                let yes = msg["yes"].as_bool().unwrap_or(false);
+                match msg["kind"].as_str() {
+                    Some("password") => {
+                        let id = msg["id"].as_u64().unwrap_or(0);
+                        if self
+                            .save_password
+                            .as_ref()
+                            .is_some_and(|(_, q, _)| *q == id)
+                        {
+                            self.save_password = None;
+                        }
+                        views::save_password_answer(id, yes);
+                    }
+                    #[cfg(target_os = "linux")]
+                    Some("media") => return self.media_answer(yes),
+                    _ => {}
                 }
-                views::save_password_answer(id, msg["save"].as_bool().unwrap_or(false));
                 self.render();
             }
             Some("spaceName") => {
@@ -2130,6 +2177,14 @@ impl App {
                     return true;
                 }
             }
+            #[cfg(target_os = "linux")]
+            Some("media") => match self.media {
+                media::Status::Installed => {
+                    self.relaunch();
+                    return true;
+                }
+                _ => self.install_media(),
+            },
             Some("privateWindow") => self.private_window(),
             Some("refresh") => self.load_panel(),
             Some("clearData") => {
@@ -2159,7 +2214,88 @@ impl App {
             "memoryMb": self.memory_total_kb / 1024,
             "memoryLoad": self.pressure.1.max(system::memory::load()),
             "policyFromFlags": self.policy_from_flags,
+            "media": self.media_row(),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn media_row(&self) -> Value {
+        media::settings_row(&self.media)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn media_row(&self) -> Value {
+        Value::Null
+    }
+
+    /// The question shown in the toolbar, if any: saving a password the active tab signed in
+    /// with, else (Linux) the codecs videos need.
+    fn ask_bar(&self, active: Option<TabId>) -> Value {
+        if let Some((_, id, question)) = self
+            .save_password
+            .as_ref()
+            .filter(|(tab, _, _)| Some(*tab) == active)
+        {
+            return json!({
+                "kind": "password", "id": id, "text": question, "yes": "Save", "no": "Not now",
+                "title": "Kept in your desktop keyring, and filled in only on this site.",
+            });
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Missing codecs nobody asked about are mentioned at each launch, until "Not now".
+            let unasked = matches!(self.media, media::Status::Missing(_));
+            let quiet = unasked && (self.private || !self.settings.media_check);
+            if !self.media_hidden
+                && !quiet
+                && let Some(bar) = media::bar(&self.media)
+            {
+                return bar;
+            }
+        }
+        Value::Null
+    }
+
+    /// Linux: the answer to the codecs bar. Returns true when the browser restarts.
+    #[cfg(target_os = "linux")]
+    fn media_answer(&mut self, yes: bool) -> bool {
+        match (&self.media, yes) {
+            (media::Status::Missing(_), true) => self.install_media(),
+            (media::Status::Missing(_), false) => {
+                self.settings.media_check = false;
+                self.settings.save();
+                self.media_hidden = true;
+            }
+            (media::Status::Installed, true) => {
+                self.relaunch();
+                return true;
+            }
+            (media::Status::Failed { command, .. }, true) => {
+                if let Some(c) = command {
+                    media::copy(c);
+                }
+                self.media_hidden = true;
+            }
+            _ => self.media_hidden = true,
+        }
+        self.render();
+        false
+    }
+
+    /// Linux: installs the missing codecs, from the bar or the settings page.
+    #[cfg(target_os = "linux")]
+    fn install_media(&mut self) {
+        let sets = match &self.media {
+            media::Status::Missing(sets) | media::Status::Failed { sets, .. } => sets.clone(),
+            _ => return,
+        };
+        media::install(self.proxy.clone(), sets.clone());
+        self.media = media::Status::Installing(sets, None);
+        self.media_hidden = false;
+        if self.panel_open.as_deref() == Some("settings") {
+            self.load_panel();
+        }
+        self.render();
     }
 
     /// Installs from the settings page, then offers to switch to the installed copy.
@@ -2632,11 +2768,7 @@ impl App {
                 Pressure::Critical => "critical".into(),
             },
             "memoryLoad": self.pressure.1,
-            "savePassword": self
-                .save_password
-                .as_ref()
-                .filter(|(tab, _, _)| Some(*tab) == active)
-                .map(|(_, id, question)| json!({ "id": id, "text": question })),
+            "ask": self.ask_bar(active),
             "updateReady": match &self.update {
                 update::Status::Ready(v) => Value::from(v.as_str()),
                 _ => Value::Null,
@@ -2865,6 +2997,8 @@ mod tests {
         assert!(saver.max_live < balanced.max_live && balanced.max_live < perf.max_live);
         assert!(saver.discard_after_secs < balanced.discard_after_secs);
         assert!(balanced.discard_after_secs < perf.discard_after_secs);
+        let views = |p: &lite_browser_core::MemoryPolicy| p.max_live + p.max_suspended;
+        assert!(views(&saver) < views(&balanced) && views(&balanced) < views(&perf));
         assert_eq!(memory_policy("unknown", 0), balanced);
         assert_eq!(balanced.memory_budget_kb, None);
         assert_eq!(

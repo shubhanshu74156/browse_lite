@@ -235,6 +235,7 @@
         : 'Not installed: running from its build folder.',
         sys.installedCopy ? '' : btn(sys.installed ? 'Update installed copy' : 'Install', 'install')),
       line(updateText, updateButton),
+      sys.media ? line(sys.media.text, sys.media.button ? btn(sys.media.button, 'media') : '') : '',
       sys.updateConfigured && sys.installedCopy ? check('autoUpdate', 'Update automatically', 'Checks once a day and installs updates at the next restart.') : '',
       line(sys.private ? 'This is a private window.' : 'Browse without saving history, cookies or a session.',
         btn('New private window', 'privateWindow')),

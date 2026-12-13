@@ -101,13 +101,14 @@
     background: var(--input); color: var(--text); font: inherit; outline: none; user-select: text; }
   #bar #namebar button { width: auto; padding: 0 12px; font-size: 13px; }
   #bar #namebar #name-ok { background: var(--accent); color: #1f2023; }
-  /* Linux: "save password?" after signing in (Windows' engine saves passwords itself). */
-  #savebar { display: none; position: absolute; inset: 0; z-index: 1; align-items: center; gap: 8px; padding: 0 8px;
+  /* A question over the toolbar (Linux): save a password after signing in (Windows' engine
+     does that itself), or install the media codecs videos need. */
+  #askbar { display: none; position: absolute; inset: 0; z-index: 1; align-items: center; gap: 8px; padding: 0 8px;
     background: var(--tab-active); }
-  #savebar.open { display: flex; }
-  #save-text { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #bar #savebar button { width: auto; padding: 0 12px; font-size: 13px; }
-  #bar #savebar #save-yes { background: var(--accent); color: #1f2023; }
+  #askbar.open { display: flex; }
+  #ask-text { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #bar #askbar button { width: auto; padding: 0 12px; font-size: 13px; }
+  #bar #askbar #ask-yes { background: var(--accent); color: #1f2023; }
 
   #progress { position: absolute; left: 0; bottom: 0; height: 2px; width: 100%; overflow: hidden; display: none; }
   #progress.on { display: block; }
@@ -170,10 +171,10 @@
     <button id="name-ok">Create</button>
     <button id="name-cancel">Cancel</button>
   </div>
-  <div id="savebar" title="Kept in your desktop keyring, and filled in only on this site.">
-    <span id="save-text"></span>
-    <button id="save-yes">Save</button>
-    <button id="save-no">Not now</button>
+  <div id="askbar">
+    <span id="ask-text"></span>
+    <button id="ask-yes"></button>
+    <button id="ask-no"></button>
   </div>
 </div>
 <div id="bookmarks"></div>
@@ -193,15 +194,21 @@
   $('menu').onclick = () => send({ t: 'panel', s: 'toggle' });
   $('update').onclick = () => send({ t: 'restartUpdate' });
   $('mem').onclick = () => send({ t: 'panel', s: 'settings' });
-  // "Save password?": shown while the tab that signed in is active.
-  let saveId = null;
-  const answerSave = (save) => { if (saveId !== null) send({ t: 'savePassword', id: saveId, save }); };
-  $('save-yes').onclick = () => answerSave(true);
-  $('save-no').onclick = () => answerSave(false);
-  const showSave = (q) => {
-    saveId = q ? q.id : null;
-    if (q) $('save-text').textContent = q.text;
-    $('savebar').classList.toggle('open', !!q);
+  // A question over the toolbar: { kind, id, text, yes, no, title }, shown as plain text.
+  let asked = null;
+  const answer = (yes) => { if (asked) send({ t: 'ask', kind: asked.kind, id: asked.id, yes }); };
+  $('ask-yes').onclick = () => answer(true);
+  $('ask-no').onclick = () => answer(false);
+  const showAsk = (q) => {
+    asked = q || null;
+    if (q) {
+      $('ask-text').textContent = q.text;
+      $('askbar').title = q.title || '';
+      $('ask-yes').textContent = q.yes || '';
+      $('ask-yes').style.display = q.yes ? '' : 'none';
+      $('ask-no').textContent = q.no || '';
+    }
+    $('askbar').classList.toggle('open', !!q);
   };
   // Called from Rust to name a new or renamed space.
   const namebar = $('namebar'), nameQ = $('name-q');
@@ -328,7 +335,7 @@
     if (dragId !== null) return setTimeout(() => window.render(s), 300); // don't rebuild mid-drag
     strip.replaceChildren();
     document.body.classList.toggle('private', s.private);
-    showSave(s.savePassword);
+    showAsk(s.ask);
     document.body.classList.toggle('maximized', s.maximized);
     const max = $('win-max');
     max.title = s.maximized ? 'Restore' : 'Maximize';
